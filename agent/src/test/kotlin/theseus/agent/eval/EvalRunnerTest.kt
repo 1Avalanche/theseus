@@ -80,7 +80,7 @@ class EvalRunnerTest {
 
     @Test fun `all fixture contexts initialize actual core without network`() {
         val data = data()
-        assertEquals(114, data.cases.size)
+        assertEquals(121, data.cases.size)
         data.cases.forEach { EvalHarness(data, it) }
     }
 

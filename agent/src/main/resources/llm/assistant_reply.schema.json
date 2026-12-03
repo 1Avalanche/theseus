@@ -4,6 +4,7 @@
     "topic": {
       "type": "string",
       "enum": [
+        "current_timezone",
         "change_timezone",
         "greeting",
         "about",
