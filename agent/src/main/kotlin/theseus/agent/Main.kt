@@ -68,6 +68,7 @@ fun main() {
             summaryModels = config.summaryModels,
             contextTokens = config.contextTokens,
         )
+    val onboarding = Onboarding(store, operations, texts, clock, config.timezoneButtons)
     val handler =
         MessageHandler(
             core,
@@ -80,6 +81,7 @@ fun main() {
             actions = reminderActions,
             dialogs = store.dialogs,
             systemCore = core,
+            onboarding = onboarding,
             modelContextTokens = config.contextTokens,
         )
     TelegramLogging.install()
@@ -99,7 +101,7 @@ fun main() {
                 core,
                 store,
                 operations,
-                Onboarding(store, operations, texts, clock, config.timezoneButtons),
+                onboarding,
                 AdminCommands(core, operations, texts),
                 config.adminChatId,
                 requireNotNull(me.username).withoutAt,

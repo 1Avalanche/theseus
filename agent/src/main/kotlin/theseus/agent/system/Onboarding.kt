@@ -29,11 +29,25 @@ class Onboarding(
                 ?.trim()
                 ?.takeWhile { !it.isWhitespace() }
                 ?.substringBefore('@')
+        if (user.isActive && command == "/cancel") {
+            store.propose(user.id, null)
+            return BotReply(texts.get("timezone.cancelled"))
+        }
         if (command in setOf("/start", "/help")) return prompt(user, input.firstName)
         if (user.name == null) return name(event)
         val callback = input.callback
-        if (callback == "ob:other") return BotReply(texts.get("onboarding.city"))
+        if (callback == "ob:other") {
+            if (user.isActive) store.propose(user.id, ZoneProposal("change", requireNotNull(user.timezone)))
+            return BotReply(texts.get("onboarding.city"))
+        }
         if (callback?.startsWith("ob:yes:") == true) return confirm(event)
+        return proposeZone(event)
+    }
+
+    private suspend fun proposeZone(event: EventSnapshot): BotReply {
+        val user = requireNotNull(event.user)
+        val input = event.input
+        val callback = input.callback
         val zone =
             if (callback?.startsWith("ob:zone:") == true) {
                 callback.substringAfterLast(':').toIntOrNull()?.let { zones.getOrNull(it)?.second }
@@ -46,7 +60,7 @@ class Onboarding(
         store.propose(user.id, proposal)
         val time = clock.instant().atZone(ZoneId.of(zone)).format(DateTimeFormatter.ofPattern("HH:mm"))
         return BotReply(
-            texts.get("onboarding.confirm", mapOf("timezone" to zone, "time" to time)),
+            texts.get(if (user.isActive) "timezone.confirm" else "onboarding.confirm", mapOf("timezone" to zone, "time" to time)),
             listOf(
                 listOf(
                     Button(texts.get("onboarding.yes"), "ob:yes:${proposal.id}"),
@@ -54,6 +68,13 @@ class Onboarding(
                 ),
             ),
         )
+    }
+
+    /** Запускает повторный выбор зоны без сброса имени и действующих напоминаний. */
+    suspend fun startChange(user: CoreUser): BotReply {
+        require(user.isActive)
+        store.propose(user.id, ZoneProposal("change", requireNotNull(user.timezone)))
+        return prompt(user, null).copy(text = texts.get("timezone.choose"))
     }
 
     fun prompt(
@@ -108,7 +129,7 @@ class Onboarding(
             )
         if (!response.successful) return errorReply(response, texts)
         store.propose(user.id, null)
-        return BotReply(texts.get("onboarding.done"))
+        return BotReply(texts.get(if (user.isActive) "timezone.done" else "onboarding.done"))
     }
 
     internal fun resolve(text: String): String? {
