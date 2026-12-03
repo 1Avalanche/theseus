@@ -68,7 +68,7 @@
 
 ## Деплой
 
-Два стенда (prod, test) на одном VPS, общий PostgreSQL; образы core и agent (`deploy/Dockerfile`) — в ghcr.io с тегом SHA коммита; деплой — вручную через GitHub Actions. CI (`.github/workflows/ci.yml`) на push и PR только проверяет. Настройка VPS, переменные окружения, откат — `docs/operations.md`.
+Два стенда (prod, test) на одном VPS, общий PostgreSQL; образы core и agent (`deploy/Dockerfile`) — в ghcr.io с тегом SHA коммита; деплой — вручную через GitHub Actions. CI (`.github/workflows/ci.yml`) запускает проверки на push в `main` и на PR без фильтра веток; push в `develop` без PR не проверяется. Настройка VPS, переменные окружения, откат — `docs/operations.md`.
 
 Деплой выполняет ограниченный серверный обработчик: пользователь `deploy` без Docker socket/группы `docker`, отдельные forced-command ключи Authorize и Deploy для каждого стенда, root-owned обработчик и конфигурация. Build release создаёт кандидат, Authorize release показывает артефакт перед approval и после него проверяет и разрешает релиз на сервере; Deploy отдельно запускает разрешённые образы по digest. Для prod сервер проверяет принадлежность коммита `main`. Новый authorizer установлен на VPS; по сообщению владельца, кандидат продвинут через test в prod и напоминание получено. Итоговый prod `state.json` и runtime image IDs независимо не сверялись. Первичная установка — `docs/deploy-setup.md`.
 

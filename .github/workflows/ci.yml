@@ -1,9 +1,10 @@
-# Проверка на push и PR: сборка, юнит- и интеграционные тесты (Testcontainers), ktlint, detekt.
+# Проверка на push в main и PR: сборка, юнит- и интеграционные тесты (Testcontainers), ktlint, detekt.
 # Только проверка — не деплой (DECISIONS.md §12).
 name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
