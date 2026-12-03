@@ -438,7 +438,7 @@ class MessageHandler(
             if (arguments == Json.parseToJsonElement("{\"topic\":\"change_timezone\"}").jsonObject) {
                 return ReminderExecution(null, onboarding?.startChange(user) ?: BotReply(texts.get("timezone.choose")))
             }
-            val result = dialogue.execute(arguments)
+            val result = dialogue.execute(arguments, user)
             if (result.isError) {
                 ReminderExecution(null, BotReply(texts.get("reply.unclassified")))
             } else {

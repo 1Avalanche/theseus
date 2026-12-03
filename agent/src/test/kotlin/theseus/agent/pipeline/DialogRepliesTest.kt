@@ -29,6 +29,22 @@ class DialogRepliesTest {
         }
     }
 
+    @Test
+    fun `timezone topic needs trusted active profile and rejects model supplied timezone`() {
+        val user = theseus.agent.core.CoreUser(7, 7, "active", "Анна", "female", "Asia/Yekaterinburg")
+        val arguments = Json.parseToJsonElement("""{"topic":"current_timezone"}""").jsonObject
+        assertEquals("В настройках твой часовой пояс — Asia/Yekaterinburg.", replies.execute(arguments, user).text)
+        assertTrue(replies.execute(arguments).isError)
+        assertTrue(replies.execute(arguments, user.copy(status = "revoked")).isError)
+        assertTrue(replies.execute(arguments, user.copy(timezone = null)).isError)
+        for (injected in listOf(
+            """{"topic":"current_timezone","timezone":"Europe/Berlin"}""",
+            """{"topic":"current_timezone","user_id":42}""",
+        )) {
+            assertTrue(replies.execute(Json.parseToJsonElement(injected).jsonObject, user).isError)
+        }
+    }
+
     private val texts = Texts.load("texts/agent.properties")
     private val replies = DialogReplies(texts)
 

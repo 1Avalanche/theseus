@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import theseus.agent.core.CoreUser
 import theseus.agent.core.ToolResult
 import theseus.agent.llm.ToolDefinition
 import theseus.agent.system.BuildInfo
@@ -17,6 +18,7 @@ class DialogReplies(
 ) {
     private val replyKeys =
         mapOf(
+            "current_timezone" to "timezone.current",
             "change_timezone" to "timezone.choose",
             "greeting" to "reply.greeting",
             "introduction" to "reply.about",
@@ -51,11 +53,22 @@ class DialogReplies(
         }
 
     /** Произвольные текст, имя пользователя и новые темы от модели не принимаются. */
-    fun execute(arguments: JsonObject): ToolResult {
+    fun execute(
+        arguments: JsonObject,
+        user: CoreUser? = null,
+    ): ToolResult {
         val topic = (arguments["topic"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         val key = if (arguments.keys == setOf("topic")) topic?.let(replyKeys::get) else null
         return when {
             key == null -> ToolResult(texts.get("tool.invalid_dialogue"), isError = true)
+            topic == "current_timezone" -> {
+                val zone = user?.takeIf { it.isActive }?.timezone
+                if (zone == null) {
+                    ToolResult(texts.get("tool.invalid_dialogue"), isError = true)
+                } else {
+                    ToolResult(texts.get(key, mapOf("timezone" to zone)), isError = false)
+                }
+            }
             topic == "introduction" -> ToolResult(introduction(), isError = false)
             else -> ToolResult(texts.get(key), isError = false)
         }
