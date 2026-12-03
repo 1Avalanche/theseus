@@ -53,6 +53,7 @@ class MessageHandler(
     private val actions: ReminderActions? = null,
     private val dialogs: theseus.agent.dialog.DialogStore? = null,
     private val systemCore: theseus.agent.system.SystemCore? = null,
+    private val onboarding: theseus.agent.system.Onboarding? = null,
     private val modelContextTokens: Int = DEFAULT_MODEL_CONTEXT,
 ) {
     private val log = LoggerFactory.getLogger(MessageHandler::class.java)
@@ -434,6 +435,9 @@ class MessageHandler(
                     ReminderExecution(ToolResult(texts.get("tool.invalid_json"), isError = true))
                 }
         return if (call.name == DialogReplies.TOOL_NAME) {
+            if (arguments == Json.parseToJsonElement("{\"topic\":\"change_timezone\"}").jsonObject) {
+                return ReminderExecution(null, onboarding?.startChange(user) ?: BotReply(texts.get("timezone.choose")))
+            }
             val result = dialogue.execute(arguments)
             if (result.isError) {
                 ReminderExecution(null, BotReply(texts.get("reply.unclassified")))

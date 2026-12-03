@@ -17,6 +17,7 @@ class DialogReplies(
 ) {
     private val replyKeys =
         mapOf(
+            "change_timezone" to "timezone.choose",
             "greeting" to "reply.greeting",
             "introduction" to "reply.about",
             "unclassified" to "reply.unclassified",

@@ -39,14 +39,16 @@ class SystemHandler(
                 .trim()
                 .takeWhile { !it.isWhitespace() }
                 .substringBefore('@')
+        val proposal = user?.let { store.proposal(it.id) }
         val system =
             user?.isActive != true ||
                 input.text == null ||
                 input.callback != null ||
                 command in AdminCommands.commands ||
-                command in setOf("/start", "/help", "/version")
+                command in setOf("/start", "/help", "/version", "/timezone") ||
+                proposal != null
         if (!system) return null
-        val event = store.beginEvent(EventSnapshot(input, user, user?.let { store.proposal(it.id) }))
+        val event = store.beginEvent(EventSnapshot(input, user, proposal))
         return resume(event)
     }
 
@@ -108,16 +110,37 @@ class SystemHandler(
                     onboarding.handle(snapshot)
                 }
             !user.isActive -> BotReply(texts.get("access.revoked"))
+            else -> processActive(snapshot, command)
+        }
+    }
+
+    private suspend fun processActive(
+        snapshot: EventSnapshot,
+        command: String,
+    ): BotReply {
+        val input = snapshot.input
+        val user = requireNotNull(snapshot.user)
+        return when {
             command in AdminCommands.commands ->
                 if (input.chatId == adminChatId) {
                     admin.handle(input, botUsername)
                 } else {
                     BotReply(texts.get("admin.forbidden"))
                 }
+            command == "/timezone" -> onboarding.startChange(user)
+            isZoneSelection(snapshot, command) -> onboarding.handle(snapshot)
             input.callback != null -> callback(input, user)
             else -> commandReply(input, command)
         }
     }
+
+    private fun isZoneSelection(
+        snapshot: EventSnapshot,
+        command: String,
+    ): Boolean =
+        snapshot.proposal != null &&
+            command !in setOf("/start", "/help", "/version") &&
+            (snapshot.input.callback == null || snapshot.input.callback.startsWith("ob:"))
 
     private suspend fun callback(
         input: Incoming,

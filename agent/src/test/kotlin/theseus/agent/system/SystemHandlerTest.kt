@@ -85,6 +85,65 @@ class SystemHandlerTest {
             assertTrue(core.requests.isEmpty())
         }
 
+    @Test
+    fun `active user changes zone only after confirmation and replay sends one patch`() =
+        runTest {
+            core.user = active
+            val system = handler()
+            assertEquals(texts.get("timezone.choose"), system.handle(Incoming("change", 7, "/timezone"))!!.text)
+            assertEquals(texts.get("onboarding.unknown_zone"), system.handle(Incoming("bad-zone", 7, "+03:00"))!!.text)
+            val offered = system.handle(Incoming("new-zone", 7, "Екатеринбург"))!!
+            assertTrue(offered.text.contains("15:00"))
+            assertTrue(offered.text.contains("Старые напоминания"))
+            assertTrue(core.requests.isEmpty())
+            val confirm =
+                Incoming(
+                    "confirm-zone",
+                    7,
+                    callback =
+                        offered.buttons
+                            .first()
+                            .first()
+                            .data,
+                )
+            assertEquals(texts.get("timezone.done"), system.handle(confirm)!!.text)
+            assertEquals(texts.get("timezone.done"), handler().handle(confirm)!!.text)
+            val operation = core.requests.single()
+            assertEquals("PATCH", operation.method)
+            assertEquals("/users/7", operation.path)
+            assertEquals("{\"timezone\":\"Asia/Yekaterinburg\"}", operation.body.toString())
+            assertNull(store.proposal(7))
+            assertNull(system.handle(Incoming("ordinary-after-change", 7, "Напомни завтра")))
+            assertEquals(texts.get("onboarding.stale"), system.handle(confirm.copy(id = "old-button"))!!.text)
+        }
+
+    @Test
+    fun `timezone cancellation invalidates old button and allows ordinary dialogue`() =
+        runTest {
+            core.user = active
+            handler().handle(Incoming("change", 7, "/timezone"))
+            val offered = handler().handle(Incoming("iana", 7, "Europe/Berlin"))!!
+            assertEquals(texts.get("timezone.cancelled"), handler().handle(Incoming("cancel", 7, "/cancel"))!!.text)
+            assertEquals(
+                texts.get("onboarding.stale"),
+                handler()
+                    .handle(
+                        Incoming(
+                            "stale-zone",
+                            7,
+                            callback =
+                                offered.buttons
+                                    .first()
+                                    .first()
+                                    .data,
+                        ),
+                    )!!
+                    .text,
+            )
+            assertNull(handler().handle(Incoming("normal", 7, "Привет")))
+            assertTrue(core.requests.isEmpty())
+        }
+
     private class FakeCore :
         CoreClient,
         SystemCore {
