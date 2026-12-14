@@ -13,6 +13,25 @@ import org.junit.jupiter.api.Test
 import theseus.agent.texts.Texts
 
 class AdminCommandsTest {
+    @Test fun `unknown api labels do not break lists or hide supported rows`() =
+        runTest {
+            val response =
+                Json
+                    .parseToJsonElement(
+                        """{"users":[{"user":{"id":7,"name":"Анна","status":"future_status"},"active_reminders":0},
+                {"user":{"id":8,"name":"Борис","status":"active"},"active_reminders":1}]}""",
+                    ).jsonObject
+            val reader = SystemCore { _, _, _, _ -> RestReply(200, response) }
+            val commands = AdminCommands(reader, OutgoingOperations(InMemoryAgentStore(), reader), texts)
+            val reply = commands.handle(Incoming("future-user-list", 1, "/users"), "test_bot")
+            org.junit.jupiter.api.Assertions
+                .assertTrue(reply.text.contains("неподдерживаемое значение"))
+            org.junit.jupiter.api.Assertions
+                .assertTrue(reply.text.contains("Борис"))
+            org.junit.jupiter.api.Assertions
+                .assertFalse(reply.text.contains("future_status"))
+        }
+
     private val texts = Texts.load("texts/agent.properties")
     private val store = InMemoryAgentStore()
     private val paths = mutableListOf<String>()

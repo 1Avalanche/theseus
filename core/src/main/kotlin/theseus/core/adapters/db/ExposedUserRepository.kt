@@ -87,12 +87,14 @@ class ExposedUserRepository(
         now: Instant,
     ) = db.tx {
         UsersTable.update({ UsersTable.id eq user.id }) {
-            it[status] = user.status.name
+            it[status] = user.statusValue
             it[name] = user.name
-            it[gender] = user.gender.name
+            it[gender] = user.genderValue
             it[timezone] = user.timezone?.id
             it[onboardedAt] = user.onboardedAt?.toUtc()
-            it[revokedAt] = if (user.status == UserStatus.REVOKED) now.toUtc() else null
+            if (user.status != UserStatus.UNSUPPORTED && user.rawStatus == null) {
+                it[revokedAt] = if (user.status == UserStatus.REVOKED) now.toUtc() else null
+            }
             it[updatedAt] = now.toUtc()
         }
         Unit
@@ -209,18 +211,28 @@ class ExposedUserRepository(
             Unit
         }
 
-    private fun ResultRow.toUser() =
-        User(
+    private fun ResultRow.toUser(): User {
+        val rawRole = this[UsersTable.role]
+        val rawStatus = this[UsersTable.status]
+        val rawGender = this[UsersTable.gender]
+        val role = UserRole.entries.firstOrNull { it != UserRole.UNSUPPORTED && it.name == rawRole }
+        val status = UserStatus.entries.firstOrNull { it != UserStatus.UNSUPPORTED && it.name == rawStatus }
+        val gender = Gender.entries.firstOrNull { it != Gender.UNSUPPORTED && it.name == rawGender }
+        return User(
             id = this[UsersTable.id],
             chatId = this[UsersTable.telegramChatId],
-            role = UserRole.valueOf(this[UsersTable.role]),
-            status = UserStatus.valueOf(this[UsersTable.status]),
+            role = role ?: UserRole.UNSUPPORTED,
+            status = status ?: UserStatus.UNSUPPORTED,
             name = this[UsersTable.name],
-            gender = Gender.valueOf(this[UsersTable.gender]),
+            gender = gender ?: Gender.UNSUPPORTED,
             timezone = this[UsersTable.timezone]?.let(ZoneId::of),
             createdAt = this[UsersTable.createdAt].toInstant(),
             onboardedAt = this[UsersTable.onboardedAt]?.toInstant(),
+            rawRole = rawRole.takeIf { role == null },
+            rawStatus = rawStatus.takeIf { status == null },
+            rawGender = rawGender.takeIf { gender == null },
         )
+    }
 
     companion object {
         private const val CHAT_LOCK_NAMESPACE = 7243

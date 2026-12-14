@@ -1,0 +1,21 @@
+[Unit]
+Description=Ночной шифрованный бэкап Theseus
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/opt/theseus/backup.env
+ExecStart=/usr/bin/python3 -I /opt/theseus/backup/backup.py
+TimeoutStartSec=45min
+Restart=on-failure
+RestartSec=10min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/theseus

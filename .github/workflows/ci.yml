@@ -29,6 +29,7 @@ jobs:
         run: |
           python3 -m unittest discover -s deploy/handler/tests -v
           python3 -m unittest discover -s deploy/monitor/tests -v
+          python3 -m unittest discover -s deploy/backup/tests -v
           ./gradlew build
       - name: Ограничения SSH и sudo в Ubuntu
         run: |
@@ -38,6 +39,12 @@ jobs:
         run: |
           docker build -f deploy/monitor/tests/Dockerfile -t theseus-monitor-check .
           docker run --rm --network none theseus-monitor-check
+      - name: Бэкап и восстановление
+        run: |
+          docker build -f deploy/backup/tests/Dockerfile -t theseus-backup-check .
+          docker run --rm --network none theseus-backup-check
+          docker pull postgres:17-alpine
+          python3 deploy/backup/tests/check_restore_integration.py -v
       - name: Отчёты тестов
         if: failure()
         uses: actions/upload-artifact@v4

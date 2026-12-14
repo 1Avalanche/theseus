@@ -136,10 +136,11 @@ class JdbcDialogStore(
                     buildList {
                         while (rows.next()) {
                             val role = rows.getString(2)
+                            val knownRole = listOf(Role.USER, Role.ASSISTANT).firstOrNull { it.name == role } ?: continue
                             add(
                                 DialogEntry(
                                     rows.getLong(1),
-                                    Role.valueOf(role),
+                                    knownRole,
                                     cipher.decrypt("dialog:$userId:${rows.getString(4)}:$role", rows.getString(3)),
                                 ),
                             )

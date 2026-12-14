@@ -109,10 +109,10 @@ internal data class UserDto(
             UserDto(
                 id = user.id,
                 chatId = user.chatId,
-                role = user.role.name.lowercase(),
-                status = user.status.name.lowercase(),
+                role = user.roleValue.lowercase(),
+                status = user.statusValue.lowercase(),
                 name = user.name,
-                gender = user.gender.name.lowercase(),
+                gender = user.genderValue.lowercase(),
                 timezone = user.timezone?.id,
                 createdAt = user.createdAt.toString(),
                 onboardedAt = user.onboardedAt?.toString(),

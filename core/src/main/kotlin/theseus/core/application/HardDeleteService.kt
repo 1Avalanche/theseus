@@ -18,7 +18,7 @@ class HardDeleteService(
     private val adminChatId: Long,
 ) {
     suspend fun requireOwner() {
-        val owner = repository.findByChatId(adminChatId) ?: throw AccountException("invalid_state")
+        val owner = supported(repository.findByChatId(adminChatId) ?: throw AccountException("invalid_state"))
         if (owner.role != UserRole.ADMIN || owner.status != UserStatus.ACTIVE) throw AccountException("invalid_state")
     }
 
@@ -37,8 +37,13 @@ class HardDeleteService(
     }
 
     private suspend fun target(id: Long): User {
-        val user = repository.lockUser(id) ?: throw AccountException("not_found")
+        val user = supported(repository.lockUser(id) ?: throw AccountException("not_found"))
         if (user.role == UserRole.ADMIN || user.chatId == adminChatId) throw AccountException("invalid_state")
+        return user
+    }
+
+    private fun supported(user: User): User {
+        if (!user.isSupported) throw AccountException("unsupported_state")
         return user
     }
 }

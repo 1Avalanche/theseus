@@ -14,7 +14,11 @@ data class Invite(
     val usedAt: Instant? = null,
     val usedByUserId: Long? = null,
     val revokedAt: Instant? = null,
+    val rawGender: String? = null,
 ) {
+    val genderValue: String get() = rawGender ?: gender.name
+    val isSupported: Boolean get() = gender != Gender.UNSUPPORTED && rawGender == null
+
     fun state(now: Instant): String =
         when {
             usedAt != null -> "used"

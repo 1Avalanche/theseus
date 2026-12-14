@@ -18,6 +18,44 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 
 class ReminderSchedulerTest {
+    @Test
+    fun `unsupported user does not send or change reminder and does not block supported user`() =
+        runTest {
+            val unsupported =
+                listOf(
+                    user().copy(status = UserStatus.UNSUPPORTED, rawStatus = "FUTURE_STATUS"),
+                    user().copy(role = theseus.core.domain.user.UserRole.UNSUPPORTED, rawRole = "FUTURE_ROLE"),
+                    user().copy(gender = theseus.core.domain.user.Gender.UNSUPPORTED, rawGender = "FUTURE_GENDER"),
+                )
+            for (future in unsupported) {
+                val repo = InMemoryReminderRepository()
+                val notify = FakeNotifier()
+                val users = InMemoryUserRepository(future, user(2, 200))
+                val first =
+                    repo.create(
+                        NewReminder(1, "Нельзя отправить", ZoneId.of("UTC"), LocalDateTime.of(2026, 11, 2, 7, 20), fireAt),
+                        fireAt,
+                    )
+                repo.create(NewReminder(2, "Можно отправить", ZoneId.of("UTC"), LocalDateTime.of(2026, 11, 2, 7, 20), fireAt), fireAt)
+                val scheduler = ReminderScheduler(repo, users, notify, texts, MutableClock(fireAt), Duration.ofMinutes(5))
+                assertEquals(1, scheduler.tick())
+                assertEquals(first, repo.find(1, first.id))
+                assertEquals(listOf(200L), notify.sent.map { it.first })
+                assertEquals(fireAt, scheduler.lastSuccessAt)
+            }
+        }
+
+    @Test
+    fun `unsupported user does not automatically resume paused series`() =
+        runTest {
+            val series = createSeries()
+            val paused = series.copy(status = ReminderStatus.PAUSED, nextFireAt = null, pausedUntil = clock.instant())
+            reminders.save(paused, clock.instant())
+            val users = InMemoryUserRepository(user().copy(status = UserStatus.UNSUPPORTED, rawStatus = "FUTURE_STATUS"))
+            assertEquals(0, scheduler(users).tick())
+            assertEquals(paused, reminders.find(1, paused.id))
+        }
+
     private val fireAt = Instant.parse("2026-11-02T07:20:00Z")
     private val clock = MutableClock(fireAt.minusSeconds(60))
     private val reminders = InMemoryReminderRepository()

@@ -69,16 +69,20 @@ class ExposedInviteRepository(
     override suspend fun listInvites(): List<Invite> =
         db.tx { InvitesTable.selectAll().orderBy(InvitesTable.createdAt).map { it.toInvite() } }
 
-    private fun ResultRow.toInvite() =
-        Invite(
+    private fun ResultRow.toInvite(): Invite {
+        val raw = this[InvitesTable.gender]
+        val gender = Gender.entries.firstOrNull { it != Gender.UNSUPPORTED && it.name == raw }
+        return Invite(
             this[InvitesTable.id],
             this[InvitesTable.codeHash],
-            Gender.valueOf(this[InvitesTable.gender]),
+            gender ?: Gender.UNSUPPORTED,
             this[InvitesTable.label],
             this[InvitesTable.createdAt].toInstant(),
             this[InvitesTable.expiresAt].toInstant(),
             this[InvitesTable.usedAt]?.toInstant(),
             this[InvitesTable.usedByUserId],
             this[InvitesTable.revokedAt]?.toInstant(),
+            rawGender = raw.takeIf { gender == null },
         )
+    }
 }

@@ -48,6 +48,28 @@ class SystemHandlerTest {
 
     private val active = CoreUser(7, 7, "active", "Аня", "female", "Europe/Moscow")
 
+    @Test fun `unsupported current profile blocks callbacks onboarding and replayed replies`() =
+        runTest {
+            val event = Incoming("future-profile-replay", 7, "/start")
+            core.user = active
+            handler().handle(event)
+            for ((index, future) in listOf(
+                active.copy(role = "future_role"),
+                active.copy(status = "future_status"),
+                active.copy(gender = "future_gender"),
+            ).withIndex()) {
+                core.user = future
+                assertEquals(texts.get("system.unsupported_state"), handler().handle(event)?.text)
+                assertEquals(
+                    texts.get("system.unsupported_state"),
+                    handler().handle(Incoming("future-callback-$index", 7, callback = "snz:42:15m"))?.text,
+                )
+                core.user = future.copy(status = "onboarding", gender = "future_gender", timezone = null)
+                assertEquals(texts.get("system.unsupported_state"), handler().handle(Incoming("future-onboarding-$index", 7, "Анна"))?.text)
+            }
+            assertTrue(core.requests.isEmpty())
+        }
+
     @Test fun `button result enters history once and replay never calls core again`() =
         runTest {
             val dialogs = theseus.agent.pipeline.FakeDialogs()

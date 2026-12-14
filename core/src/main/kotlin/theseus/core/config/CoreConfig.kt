@@ -165,7 +165,7 @@ private class EnvReader(
     fun gender(name: String): Gender {
         val raw = env[name]?.trim()
         if (raw.isNullOrEmpty()) return Gender.UNSPECIFIED
-        return Gender.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+        return Gender.entries.firstOrNull { it != Gender.UNSUPPORTED && it.name.equals(raw, ignoreCase = true) }
             ?: Gender.UNSPECIFIED.also { errors += "$name: ожидается male | female | unspecified" }
     }
 

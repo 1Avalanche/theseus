@@ -72,6 +72,7 @@ class ReminderScheduler(
                 val current = reminders.find(paused.userId, paused.id) ?: return@withUserLock
                 val now = clock.instant()
                 if (current.status != ReminderStatus.PAUSED || current.pausedUntil == null || current.pausedUntil > now) return@withUserLock
+                if (users.findById(current.userId)?.isSupported == false) return@withUserLock
                 val next = schedule.nextPlanned(current, now)
                 reminders.save(
                     current.copy(
@@ -109,6 +110,10 @@ class ReminderScheduler(
                 return@withUserLock false
             }
             val user = users.findById(reminder.userId)
+            if (user != null && !user.isSupported) {
+                log.warn("Доставка пропущена: user_id={}, reason=unsupported_state", user.id)
+                return@withUserLock false
+            }
             if (user == null || user.status != UserStatus.ACTIVE) {
                 val next = if (reminder.recurrenceRule == null) null else schedule.nextPlanned(reminder, now)
                 reminders.record(

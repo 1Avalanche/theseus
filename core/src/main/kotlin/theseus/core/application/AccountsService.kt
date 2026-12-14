@@ -86,6 +86,7 @@ class AccountsService(
         gender: Gender,
         label: String?,
     ): Pair<Invite, String> {
+        if (gender == Gender.UNSUPPORTED) fail("invalid_arguments")
         if (label != null && label.codePointCount(0, label.length) > MAX_NAME_LENGTH) fail("invalid_arguments")
         val code = newCode()
         val now = clock.instant()
@@ -99,6 +100,7 @@ class AccountsService(
         if (chatId <= 0 || code.isBlank() || code.length > MAX_CODE_LENGTH) fail("invalid_arguments")
         repository.lockChat(chatId)
         val invite = repository.lockInvite(hashCode(code)) ?: fail("invite_not_found")
+        if (!invite.isSupported) fail("unsupported_state")
         when (invite.state(clock.instant())) {
             "used" -> fail("invite_used")
             "revoked" -> fail("invite_revoked")
@@ -113,6 +115,7 @@ class AccountsService(
 
     suspend fun requireAvailable(id: Long): User =
         repository.lockUser(id)?.also {
+            if (!it.isSupported) fail("unsupported_state")
             if (it.status == UserStatus.REVOKED) fail("invalid_state")
         } ?: fail("not_found")
 
@@ -123,6 +126,7 @@ class AccountsService(
         gender: Gender?,
     ): User {
         val user = requireAvailable(id)
+        if (gender == Gender.UNSUPPORTED) fail("invalid_arguments")
         val trimmed = name?.trim()
         if (trimmed != null && trimmed.codePointCount(0, trimmed.length) !in 1..MAX_NAME_LENGTH) fail("invalid_arguments")
         val zone =
@@ -143,6 +147,7 @@ class AccountsService(
         restore: Boolean,
     ): User {
         val user = repository.lockUser(id) ?: fail("not_found")
+        if (!user.isSupported) fail("unsupported_state")
         if (restore) {
             if (user.status != UserStatus.REVOKED) fail("invalid_state")
         } else if (user.status == UserStatus.REVOKED || user.role == UserRole.ADMIN) {
@@ -167,6 +172,7 @@ class AccountsService(
 
     suspend fun revokeInvite(id: Long): Invite {
         val invite = repository.lockInvite(id) ?: fail("not_found")
+        if (!invite.isSupported) fail("unsupported_state")
         if (invite.usedAt != null || invite.revokedAt != null) fail("invalid_state")
         return invite.copy(revokedAt = clock.instant()).also { repository.saveInvite(it) }
     }

@@ -58,20 +58,23 @@ class SystemHandler(
         val snapshot = persisted.snapshot
         val input = snapshot.input
         val current = core.findUserByChat(input.chatId)
-        if (current?.status == "revoked") return BotReply(texts.get("access.revoked"))
-        if (current != null && current.status !in setOf("active", "onboarding")) return BotReply(texts.get("access.revoked"))
-        if (snapshot.user != null && current?.id != snapshot.user.id) return BotReply(texts.get("access.revoked"))
-        if (persisted.delivered) return BotReply("")
-        persisted.reply?.let { return it }
-        val reply =
-            if (snapshot.dialogue && current?.isActive == true) {
-                reminderActions?.recoverDialogue(input.id, current) ?: process(snapshot)
-            } else {
-                process(snapshot)
+        val denied = accessDenied(snapshot, current, texts)
+        return when {
+            denied != null -> denied
+            persisted.delivered -> BotReply("")
+            persisted.reply != null -> requireNotNull(persisted.reply)
+            else -> {
+                val reply =
+                    if (snapshot.dialogue && current?.isActive == true) {
+                        reminderActions?.recoverDialogue(input.id, current) ?: process(snapshot)
+                    } else {
+                        process(snapshot)
+                    }
+                rememberRecovered(snapshot.dialogue, current, input.id, reply)
+                store.finishEvent(input.id, reply)
+                reply
             }
-        rememberRecovered(snapshot.dialogue, current, input.id, reply)
-        store.finishEvent(input.id, reply)
-        return reply
+        }
     }
 
     private suspend fun rememberRecovered(
@@ -101,6 +104,7 @@ class SystemHandler(
         return when {
             snapshot.dialogue -> BotReply(texts.get("reply.unconfirmed"))
             user == null -> activate(input, command)
+            !user.isSupported -> BotReply(texts.get("system.unsupported_state"))
             input.text == null && input.callback == null -> BotReply(texts.get("reply.text_only"))
             command == "/hard_delete" -> deleteUser(input, user.id)
             user.status == "onboarding" ->
@@ -212,3 +216,15 @@ class SystemHandler(
         )
     }
 }
+
+private fun accessDenied(
+    snapshot: EventSnapshot,
+    current: CoreUser?,
+    texts: Texts,
+): BotReply? =
+    when {
+        current != null && !current.isSupported -> BotReply(texts.get("system.unsupported_state"))
+        current?.status == "revoked" -> BotReply(texts.get("access.revoked"))
+        snapshot.user != null && current?.id != snapshot.user.id -> BotReply(texts.get("access.revoked"))
+        else -> null
+    }

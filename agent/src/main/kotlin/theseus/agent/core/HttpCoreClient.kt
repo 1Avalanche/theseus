@@ -26,6 +26,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import java.util.UUID
@@ -67,7 +68,12 @@ class HttpCoreClient(
     override suspend fun findUserByChat(chatId: Long): CoreUser? {
         val response = http.get("$baseUrl/internal/v1/users/by-chat/$chatId") { bearerAuth(serviceToken) }
         return when (response.status) {
-            HttpStatusCode.OK -> json.decodeFromString<CoreUser>(response.bodyAsText())
+            HttpStatusCode.OK -> {
+                val body = json.parseToJsonElement(response.bodyAsText()).jsonObject
+                val role = body.getValue("role").jsonPrimitive
+                require(role.isString)
+                json.decodeFromJsonElement(CoreUser.serializer(), body).copy(role = role.content)
+            }
             HttpStatusCode.NotFound -> null
             else -> throw CoreUnavailableException("users/by-chat: ${response.status}")
         }
