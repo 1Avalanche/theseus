@@ -27,6 +27,17 @@ import java.time.ZoneOffset
 
 class MessageHandlerTest {
     @Test
+    fun `unknown profile gender does not call model or tools`() =
+        runTest {
+            val user = owner.copy(gender = "future_value")
+            val core = FakeCore(mapOf(user.chatId to user))
+            val llm = FakeLlm()
+            assertNull(handler(core, llm).handle(user.chatId, "напомни завтра"))
+            assertTrue(llm.requests.isEmpty())
+            assertTrue(core.calls.isEmpty())
+        }
+
+    @Test
     fun `ambiguous batch pause never changes either series and offers ids`() =
         runTest {
             val core = FakeCore(mapOf(owner.chatId to owner))

@@ -56,6 +56,7 @@ class AccountsRoutes(
             post("/internal/v1/users/activate") {
                 mutate(call, "POST /users/activate", null, setOf("chat_id", "invite_code"), authorize = { body ->
                     val current = accounts.users().firstOrNull { it.user.chatId == body.long("chat_id") }?.user
+                    if (current != null && !current.isSupported) throw AccountException("unsupported_state")
                     if (current?.status == UserStatus.REVOKED) throw AccountException("invalid_state")
                 }) { body ->
                     val (user, invite) = accounts.activate(body.long("chat_id"), body.string("invite_code"))
@@ -416,7 +417,7 @@ internal fun inviteJson(
     now: Instant,
 ) = buildJsonObject {
     put("id", invite.id)
-    put("gender", invite.gender.name.lowercase())
+    put("gender", invite.genderValue.lowercase())
     put("state", invite.state(now))
     put("label", invite.label?.let(::JsonPrimitive) ?: JsonNull)
     put("created_at", invite.createdAt.toString())

@@ -33,6 +33,48 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `future dialog role stays stored while known history remains readable`() =
+        runTest {
+            val saved = pool()
+            store(saved).use { journal ->
+                val session = journal.dialogs.open(977, 9977, clock.instant())
+                journal.dialogs.append(
+                    session.id,
+                    977,
+                    "known-history-role",
+                    theseus.agent.llm.Role.USER,
+                    "Известная запись",
+                    clock.instant(),
+                )
+                saved.connection.use { connection ->
+                    connection.createStatement().use { statement ->
+                        statement.execute("alter table dialog_messages drop constraint dialog_messages_role_check")
+                        statement.execute(
+                            """insert into dialog_messages(session_id,user_id,event_id,role,content,created_at)
+                            values (${session.id},977,'future-history-role','FUTURE_ROLE','opaque-future-payload',now())""",
+                        )
+                    }
+                }
+                val resumed = journal.dialogs.open(977, 9977, clock.instant().plusSeconds(1))
+                assertEquals(listOf("Известная запись"), resumed.entries.map { it.content })
+                saved.connection.use { connection ->
+                    connection.createStatement().use { statement ->
+                        statement
+                            .executeQuery(
+                                "select role || ':' || content from dialog_messages where event_id='future-history-role'",
+                            ).use { row ->
+                                assertTrue(row.next())
+                                assertEquals("FUTURE_ROLE:opaque-future-payload", row.getString(1))
+                            }
+                        statement.execute("delete from dialog_messages where event_id='future-history-role'")
+                        statement.execute(
+                            "alter table dialog_messages add constraint dialog_messages_role_check check(role in ('USER','ASSISTANT'))",
+                        )
+                    }
+                }
+            }
+        }
+
     @Test fun `sent reply targets survive restart remain user scoped expire and erase with user`() =
         runTest {
             val now = clock.instant()

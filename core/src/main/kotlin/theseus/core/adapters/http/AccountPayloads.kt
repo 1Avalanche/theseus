@@ -28,7 +28,7 @@ internal fun JsonObject.int(key: String): Int {
 }
 
 internal fun String.gender(): Gender =
-    Gender.entries.firstOrNull { it.name.lowercase() == this } ?: throw AccountException("invalid_arguments")
+    Gender.entries.firstOrNull { it != Gender.UNSUPPORTED && it.name.lowercase() == this } ?: throw AccountException("invalid_arguments")
 
 internal fun ApplicationCall.id(): Long = parameters["id"]?.toLongOrNull()?.takeIf { it > 0 } ?: throw AccountException("invalid_arguments")
 

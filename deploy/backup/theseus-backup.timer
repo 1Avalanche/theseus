@@ -1,0 +1,11 @@
+[Unit]
+Description=Бэкап Theseus ежедневно в 03:00 Екатеринбурга
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=theseus-backup.service
+
+[Install]
+WantedBy=timers.target

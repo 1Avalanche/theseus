@@ -2,6 +2,7 @@ package theseus.agent.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 
 /** Пользователь из core (`GET /internal/v1/users/by-chat/{chat_id}`). */
@@ -13,8 +14,14 @@ data class CoreUser(
     val name: String?,
     val gender: String,
     val timezone: String?,
+    /** Роль проверяется по актуальному REST-ответу; формат старых снимков событий не меняется. */
+    @Transient val role: String = "user",
 ) {
-    val isActive: Boolean get() = status == "active" && timezone != null
+    val isSupported: Boolean get() =
+        status in setOf("active", "onboarding", "revoked") &&
+            role in setOf("user", "admin") &&
+            gender in setOf("male", "female", "unspecified")
+    val isActive: Boolean get() = isSupported && status == "active" && timezone != null
 }
 
 /** Инструмент MCP в виде, пригодном для передачи модели. */

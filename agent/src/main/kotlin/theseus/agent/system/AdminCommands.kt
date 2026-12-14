@@ -35,7 +35,7 @@ class AdminCommands(
                         mapOf(
                             "id" to user.value("id"),
                             "name" to user.value("name"),
-                            "status" to texts.get("admin.user_status.${user.value("status")}"),
+                            "status" to enumLabel(user, "status", setOf("active", "onboarding", "revoked"), "user_status"),
                             "count" to row.value("active_reminders"),
                             "activity" to row.value("last_activity_at"),
                             "label" to row.value("invite_label"),
@@ -96,8 +96,8 @@ class AdminCommands(
                 "admin.invite_row",
                 mapOf(
                     "id" to row.value("id"),
-                    "state" to texts.get("admin.invite_state.${row.value("state")}"),
-                    "gender" to texts.get("admin.gender.${row.value("gender")}"),
+                    "state" to enumLabel(row, "state", setOf("active", "used", "expired", "revoked"), "invite_state"),
+                    "gender" to enumLabel(row, "gender", setOf("male", "female", "unspecified"), "gender"),
                     "label" to row.value("label"),
                     "expires" to row.value("expires_at"),
                 ),
@@ -118,6 +118,17 @@ class AdminCommands(
             command == "/invite_revoke" -> BotReply(texts.get("admin.updated"))
             else -> accessReply(command, result.body)
         }
+    }
+
+    private fun enumLabel(
+        row: JsonObject,
+        field: String,
+        known: Set<String>,
+        prefix: String,
+    ): String {
+        val value = row.getValue(field).jsonPrimitive
+        require(value.isString)
+        return texts.get(if (value.content in known) "admin.$prefix.${value.content}" else "admin.unsupported_value")
     }
 
     private fun accessReply(

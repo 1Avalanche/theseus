@@ -1,0 +1,5 @@
+**
+!deploy/
+!deploy/backup/
+!deploy/backup/**
+**/__pycache__/

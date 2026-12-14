@@ -139,6 +139,35 @@ class HttpCoreClientTest {
         }
 
     @Test
+    fun `unknown profile values remain readable but never grant access`() =
+        runTest {
+            val known = mapOf("role" to "user", "status" to "active", "gender" to "female")
+            for (field in known.keys) {
+                val fields = known + (field to "future_value")
+                val body =
+                    """{"id":7,"chat_id":4242,"role":"${fields["role"]}","status":"${fields["status"]}",""" +
+                        """"name":"Аня","gender":"${fields["gender"]}","timezone":"Europe/Moscow"}"""
+                val user = requireNotNull(client(HttpStatusCode.OK, body).findUserByChat(4242))
+                assertFalse(user.isActive, field)
+            }
+        }
+
+    @Test
+    fun `missing required role is not disguised as an unsupported or ordinary user`() =
+        runTest {
+            val body = """{"id":7,"chat_id":4242,"status":"active","name":"Аня","gender":"female","timezone":"UTC"}"""
+            assertThrows<NoSuchElementException> { client(HttpStatusCode.OK, body).findUserByChat(4242) }
+        }
+
+    @Test
+    fun `checking current role does not change stored event user format`() {
+        val user = CoreUser(7, 4242, "active", "Аня", "female", "UTC", role = "admin")
+        val serialized = Json.encodeToString(CoreUser.serializer(), user)
+        assertFalse("role" in Json.parseToJsonElement(serialized).jsonObject)
+        assertEquals("user", Json.decodeFromString<CoreUser>(serialized).role)
+    }
+
+    @Test
     fun `core failure is not mistaken for unknown chat`() =
         runTest {
             assertThrows<CoreUnavailableException> { client(HttpStatusCode.ServiceUnavailable, "").findUserByChat(1) }
