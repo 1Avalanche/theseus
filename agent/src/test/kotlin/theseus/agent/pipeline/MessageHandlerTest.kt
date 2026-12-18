@@ -229,7 +229,14 @@ class MessageHandlerTest {
                     )
                 }
             handler(
-                FakeCore(mapOf(owner.chatId to owner)),
+                FakeCore(
+                    mapOf(owner.chatId to owner),
+                    ToolResult(
+                        """{"reminder":{"id":42,"kind":"one_time","status":"done","text":"Трейсы","timezone":"Europe/Moscow",
+                            "schedule":{"at_local":"2026-11-16T09:00"}}}""",
+                        false,
+                    ),
+                ),
                 llm,
                 systemCore = system,
             ).handleReply(owner.chatId, "Перенеси на вечер", "reply", 123)

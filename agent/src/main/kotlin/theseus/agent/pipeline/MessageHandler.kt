@@ -5,12 +5,19 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 import theseus.agent.core.CoreClient
 import theseus.agent.core.CoreUser
 import theseus.agent.core.ToolResult
+import theseus.agent.dialog.ListReference
 import theseus.agent.llm.ChatMessage
 import theseus.agent.llm.LlmClient
 import theseus.agent.llm.LlmRequest
@@ -62,6 +69,7 @@ class MessageHandler(
     private val persona = PersonaAnswers(texts)
     private var tools: List<ToolDefinition>? = null
     private val memory = dialogs?.let { ConversationMemory(it, texts) }
+    private val replyTargets = ReplyTargets(core, dialogs, systemCore, renderer, texts, clock)
 
     /** Текст ответа или `null`, если отвечать не нужно. */
     suspend fun handle(
@@ -143,6 +151,7 @@ class MessageHandler(
         return reply
     }
 
+    @Suppress("ReturnCount") // Недоступная цель и завершённый ход сразу возвращают готовый ответ.
     private suspend fun conversation(
         user: CoreUser,
         text: String,
@@ -168,35 +177,18 @@ class MessageHandler(
                     }
                 }
         }
-        var currentText = text
-        replyMessageId?.let { id ->
-            replyContext(user, id)?.let { context -> currentText = "$context\n\n$text" }
+        val reference = replyMessageId?.let { replyTargets.context(user, it) }
+        val toolContext = ToolContext(reference)
+        reference?.let {
+            it.unavailable?.let { error -> return BotReply(error) }
+            it.card?.let { card -> toolContext.view = card }
         }
-        messages += ChatMessage(Role.USER, currentText)
-        val rawResults = mutableMapOf<String, String>()
+        messages += ChatMessage(Role.USER, reference?.let { "${it.context}\n\n$text" } ?: text)
         repeat(maxToolRounds + 1) {
-            round(user, messages, zone, now, "$eventId:usage:$it", budget, session, text, rawResults)?.let { return it }
+            round(user, messages, zone, now, "$eventId:usage:$it", budget, session, text, toolContext)?.let { return it }
         }
         log.warn("Превышено число раундов инструментов, user_id={}", user.id)
         return BotReply(texts.get("reply.budget"))
-    }
-
-    private suspend fun replyContext(
-        user: CoreUser,
-        messageId: Long,
-    ): String? {
-        val target = dialogs?.replyTarget(user.id, messageId, clock.instant())
-        if (target != null) {
-            val data =
-                kotlinx.serialization.json.buildJsonObject {
-                    put("reminder_id", kotlinx.serialization.json.JsonPrimitive(target.reminderId))
-                    put("kind", kotlinx.serialization.json.JsonPrimitive(target.kind))
-                    put("timezone", kotlinx.serialization.json.JsonPrimitive(target.timezone))
-                }
-            return texts.get("context.reply_message", mapOf("target" to data.toString()))
-        }
-        val delivery = systemCore?.request("GET", "/deliveries/by-message?user_id=${user.id}&message_id=$messageId", null, null)
-        return if (delivery?.successful == true) texts.get("context.reply", mapOf("delivery" to delivery.body.toString())) else null
     }
 
     private suspend fun complete(
@@ -251,19 +243,58 @@ class MessageHandler(
         budget: TurnBudget,
         session: theseus.agent.dialog.DialogSession?,
         question: String,
-        rawResults: MutableMap<String, String>,
+        toolContext: ToolContext,
     ): BotReply? {
         budget.trace.mark("context_tools")
-        fitHistory(messages)
-        val response = complete(user, LlmRequest(messages.toList(), tools()), usageKey, budget)
+        val reference = toolContext.reference
+        val definitions = tools().filterNot { reference?.hides(it.name) == true }
+        fitHistory(messages, definitions)
+        val response = complete(user, LlmRequest(messages.toList(), definitions), usageKey, budget)
         log.debug("LLM ответила моделью {}, usage={}", response.model, response.usage)
         val calls = response.message.toolCalls
-        if (calls.isEmpty()) {
-            budget.trace.stopped("no_tool")
-            log.info("Ответ модели без вызова инструмента, user_id={}", user.id)
-            return BotReply(texts.get(if (budget.mutationStarted) "reply.unconfirmed" else "reply.unclassified"))
+        return when {
+            calls.isEmpty() -> finishWithoutTools(user, budget)
+            reference != null && calls.any { !reference.allows(it, question) } -> {
+                val key =
+                    when {
+                        reference.items.isNotEmpty() -> "reply.reply_list"
+                        reference.id == null -> "reply.reply_missing"
+                        else -> "reply.reply_conflict"
+                    }
+                BotReply(texts.get(key))
+            }
+            calls.singleOrNull()?.let(dialogue::approvedTopic) == "show_reminder" ->
+                if (CHANGE_REQUEST.containsMatchIn(question)) {
+                    BotReply(texts.get("reply.clarify"))
+                } else {
+                    showReplyView(user, usageKey, budget, toolContext, calls)
+                }
+            else -> toolRound(user, messages, zone, now, usageKey, budget, session, question, toolContext, response.message)
         }
-        return toolRound(user, messages, zone, now, usageKey, budget, session, question, rawResults, response.message)
+    }
+
+    private suspend fun showReplyView(
+        user: CoreUser,
+        usageKey: String,
+        budget: TurnBudget,
+        toolContext: ToolContext,
+        calls: List<ToolCall>,
+    ): BotReply {
+        budget.tools(calls, maxToolRounds)
+        toolContext.view?.let { (text, result) ->
+            recordQuotedView(user, usageKey, text, result, toolContext.reference)
+            return BotReply(text)
+        }
+        return BotReply(texts.get("reply.unclassified"))
+    }
+
+    private fun finishWithoutTools(
+        user: CoreUser,
+        budget: TurnBudget,
+    ): BotReply {
+        budget.trace.stopped("no_tool")
+        log.info("Ответ модели без вызова инструмента, user_id={}", user.id)
+        return BotReply(texts.get(if (budget.mutationStarted) "reply.unconfirmed" else "reply.unclassified"))
     }
 
     private suspend fun toolRound(
@@ -275,7 +306,7 @@ class MessageHandler(
         budget: TurnBudget,
         session: theseus.agent.dialog.DialogSession?,
         question: String,
-        rawResults: MutableMap<String, String>,
+        toolContext: ToolContext,
         message: ChatMessage,
     ): BotReply? {
         val calls = message.toolCalls
@@ -285,6 +316,7 @@ class MessageHandler(
         // Генерация о себе требует отдельного обращения; смешанный ответ не должен терять уже исполненное изменение.
         if (calls.any(::isAbout) && calls.any { it.name != DialogReplies.TOOL_NAME }) throw BudgetExceeded(StopReason.MIXED_PERSONA)
         messages += message
+        val rawResults = toolContext.rawResults
         val targetChanges = calls.filter { it.name in TARGET_CHANGES }
         val candidates = candidateResult(messages, rawResults)
         if (ToolResultContext.incompleteSelection(rawResults.values, calls)) return BotReply(texts.get("reply.search_truncated"))
@@ -295,7 +327,7 @@ class MessageHandler(
                 calls.mapIndexed { index, call ->
                     budget.trace.executing(call)
                     if (call.name in TARGET_CHANGES || call.name == "create_reminder") budget.mutationStarted = true
-                    val execution = executeCall(user, call, "$usageKey:tool:$index", session, question, budget, messages)
+                    val execution = executeCall(user, call, "$usageKey:tool:$index", session, question, budget, messages, toolContext)
                     if (call.name == "list_reminders" &&
                         execution.result?.isError == false
                     ) {
@@ -309,8 +341,54 @@ class MessageHandler(
                 budget.trace.mark("render")
                 render(call, execution, candidates, zone, now)
             }
+        return finishToolRound(user, usageKey, messages, toolContext, results, rendered, question)
+    }
+
+    @Suppress("ReturnCount") // Чтение возвращается модели либо завершается уточнением.
+    private suspend fun finishToolRound(
+        user: CoreUser,
+        usageKey: String,
+        messages: MutableList<ChatMessage>,
+        toolContext: ToolContext,
+        results: List<Pair<ToolCall, ReminderExecution>>,
+        rendered: List<String?>,
+        question: String,
+    ): BotReply? {
+        val viewResult =
+            results
+                .singleOrNull()
+                ?.takeIf { it.first.name == "get_reminder" }
+                ?.second
+                ?.result
+        val viewText = rendered.singleOrNull()
+        if (viewResult?.isError == false && viewText != null) {
+            if (toolContext.reference?.id != null) {
+                toolContext.view = viewText to viewResult
+                val call = results.single().first
+                val context = texts.get("context.reply_view")
+                messages += ChatMessage(Role.TOOL, context, toolCallId = call.id)
+                return null
+            }
+            if (CHANGE_REQUEST.containsMatchIn(question)) {
+                return BotReply(texts.get("reply.clarify"))
+            }
+            actions?.recordReplyView(user, usageKey, viewText, viewResult)
+        }
+        val listResult =
+            results
+                .singleOrNull()
+                ?.takeIf { it.first.name == "list_reminders" }
+                ?.second
+                ?.result
+        if (listResult?.isError == false && viewText != null) {
+            recordList(user, usageKey, viewText, memory?.listReferences(listResult.text).orEmpty())
+        }
+        val topic = results.singleOrNull()?.first?.let(dialogue::approvedTopic)
+        if (topic in LINKED_CLARIFICATIONS && viewText != null) {
+            toolContext.view?.let { (_, card) -> recordQuotedView(user, usageKey, viewText, card, toolContext.reference) }
+        }
         val renderedReplies = rendered.filterNotNull()
-        log.info("Обработаны инструменты, user_id={}, calls={}, rendered={}", user.id, calls.size, renderedReplies.size)
+        log.info("Обработаны инструменты, user_id={}, calls={}, rendered={}", user.id, results.size, renderedReplies.size)
         return if (renderedReplies.isNotEmpty()) {
             // Не терять уже выполненные действия и не предлагать модели повторить их при частичном успехе.
             val replies = if (renderedReplies.size == results.size) renderedReplies else renderedReplies + texts.get("reply.unconfirmed")
@@ -325,10 +403,39 @@ class MessageHandler(
         } else {
             results.forEach { (call, result) ->
                 val raw = requireNotNull(result.result).text
-                rawResults[call.id] = raw
+                toolContext.rawResults[call.id] = raw
                 messages += ChatMessage(Role.TOOL, ToolResultContext.compact(call.name, raw), toolCallId = call.id)
             }
             null
+        }
+    }
+
+    private suspend fun recordList(
+        user: CoreUser,
+        key: String,
+        text: String,
+        refs: List<ListReference>,
+    ) {
+        if (refs.isEmpty()) return
+        val data =
+            buildJsonObject {
+                put("references", Json.encodeToJsonElement(ListSerializer(ListReference.serializer()), refs))
+            }
+        actions?.recordReplyView(user, key, text, data)
+    }
+
+    private suspend fun recordQuotedView(
+        user: CoreUser,
+        key: String,
+        text: String,
+        card: ToolResult,
+        reference: ReplyReference?,
+    ) {
+        val occurrence = reference?.occurrence
+        if (occurrence == null) {
+            actions?.recordReplyView(user, key, text, card)
+        } else {
+            recordList(user, key, text, listOf(ListReference(requireNotNull(reference.id), occurrence)))
         }
     }
 
@@ -341,8 +448,10 @@ class MessageHandler(
     }
 
     /** Старую текстовую историю можно убрать; текущий ввод, reply и цепочки инструментов сохраняются целиком. */
-    private suspend fun fitHistory(messages: MutableList<ChatMessage>) {
-        val definitions = tools()
+    private fun fitHistory(
+        messages: MutableList<ChatMessage>,
+        definitions: List<ToolDefinition>,
+    ) {
         val limit = minOf(MAX_INPUT_TOKENS, modelContextTokens - OUTPUT_TOKENS)
         while (!theseus.agent.llm.ContextBudget
                 .fits(LlmRequest(messages, definitions), limit) &&
@@ -366,12 +475,21 @@ class MessageHandler(
         question: String,
         budget: TurnBudget,
         messages: List<ChatMessage>,
+        toolContext: ToolContext,
     ): ReminderExecution {
+        val reference = toolContext.reference
         if (call.name == "resolve_reference" && memory != null) {
             val args =
                 runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull()
                     ?: return ReminderExecution(ToolResult(texts.get("tool.invalid_json"), true))
-            return memory.resolve(session, args)
+            if (reference == null) return memory.resolve(session, args)
+            return resolveQuotedItem(user, reference, args, toolContext, question)
+        }
+        if (call.name == "find_reminders" && reference?.isMissing == true) {
+            return findUnboundTarget(user, call, key, question)
+        }
+        if (call.name == "get_reminder" && reference?.card != null) {
+            return ReminderExecution(reference.card.second)
         }
         if (!isAbout(call)) return execute(user, call, key)
         val instructions =
@@ -401,6 +519,50 @@ class MessageHandler(
                 budget,
             ).message
         return ReminderExecution(null, BotReply(persona.render(answer)))
+    }
+
+    private suspend fun resolveQuotedItem(
+        user: CoreUser,
+        reference: ReplyReference,
+        args: JsonObject,
+        toolContext: ToolContext,
+        question: String,
+    ): ReminderExecution {
+        val number = args.numericId("number")?.takeIf { it in 1..reference.items.size.toLong() }
+        val item =
+            number?.let { reference.items[it.toInt() - 1] }
+                ?: return ReminderExecution(null, BotReply(texts.get("reply.reply_list")))
+        if (quotedNumber(question) != number) {
+            return ReminderExecution(null, BotReply(texts.get("reply.reply_list")))
+        }
+        val selected = replyTargets.load(user, item)
+        selected.unavailable?.let { return ReminderExecution(null, BotReply(it)) }
+        toolContext.reference = selected
+        toolContext.view = selected.card
+        return ReminderExecution(ToolResult(selected.context, false))
+    }
+
+    private suspend fun findUnboundTarget(
+        user: CoreUser,
+        call: ToolCall,
+        key: String,
+        question: String,
+    ): ReminderExecution {
+        val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull()
+        val query = (args?.get("query") as? JsonPrimitive)?.content.orEmpty().trim()
+        if (query.isBlank() || !question.contains(query, ignoreCase = true)) {
+            return ReminderExecution(null, BotReply(texts.get("reply.reply_missing")))
+        }
+        val result = execute(user, call, key).result ?: return ReminderExecution(null, BotReply(texts.get("reply.reply_missing")))
+        if (result.isError) return ReminderExecution(result)
+        val data = Json.parseToJsonElement(result.text).jsonObject
+        val candidates = (data["candidates"] as? JsonArray).orEmpty().take(5)
+        val preview = JsonObject(mapOf("candidates" to JsonArray(candidates))).toString()
+        val refs = memory?.listReferences(preview).orEmpty().map { it.copy(confirmationRequired = true) }
+        val rendered = renderer.render("find_reminders", preview, ZoneId.of(requireNotNull(user.timezone)), clock.instant())
+        val text = if (refs.isEmpty()) texts.get("reply.error.not_found") else texts.get("reply.reply_candidates") + "\n" + rendered
+        recordList(user, key, text, refs)
+        return ReminderExecution(null, BotReply(text))
     }
 
     private fun render(
@@ -459,12 +621,21 @@ class MessageHandler(
                 ).also { tools = it }
         }
 
+    private class ToolContext(
+        var reference: ReplyReference?,
+    ) {
+        val rawResults = mutableMapOf<String, String>()
+        var view: Pair<String, ToolResult>? = null
+    }
+
     companion object {
+        private val CHANGE_REQUEST = Regex("(?iu)^\\s*(перенеси|отложи|измени|передвинь|напомни ещё раз|лучше)")
+        private val LINKED_CLARIFICATIONS = setOf("missing_time", "invalid_time", "invalid_date", "time_in_past")
+
         const val DEFAULT_MAX_TOOL_ROUNDS = 2
         private const val PERSONA_HISTORY_MESSAGES = 5
         private const val DEFAULT_MODEL_CONTEXT = 18000
         private const val MAX_INPUT_TOKENS = 16000
         private const val OUTPUT_TOKENS = 2000
-        private val TARGET_CHANGES = setOf("update_reminder", "delete_reminder", "snooze_reminder", "pause_reminder", "resume_reminder")
     }
 }

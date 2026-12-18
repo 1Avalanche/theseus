@@ -29,6 +29,12 @@
         {"id": 22, "text": "Пить воду", "status": "active", "recurrence": {"freq": "daily", "time": "18:45", "start_date": "2026-11-01"}}
       ]
     },
+    "trace_reply": {
+      "reminders": [
+        {"id": 41, "text": "Проверить пачки трейсов", "status": "done", "when": {"date": "2026-12-18", "time": "16:00"}},
+        {"id": 42, "text": "Забрать посылку", "status": "active", "when": {"date": "2026-12-19", "time": "09:00"}}
+      ]
+    },
     "empty": {
       "reminders": []
     },

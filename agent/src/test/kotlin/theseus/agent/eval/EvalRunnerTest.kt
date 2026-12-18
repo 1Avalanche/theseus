@@ -15,12 +15,203 @@ import theseus.agent.llm.LlmRequest
 import theseus.agent.llm.LlmResponse
 import theseus.agent.llm.Role
 import theseus.agent.llm.ToolCall
+import theseus.agent.pipeline.FakeDialogs
+import theseus.agent.system.EventSnapshot
+import theseus.agent.system.InMemoryAgentStore
+import theseus.agent.system.Incoming
+import theseus.agent.system.ReminderReplyLinks
+import theseus.agent.system.RestReply
+import theseus.agent.system.SystemCore
 import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDateTime
 
 class EvalRunnerTest {
+    @Suppress("LongMethod") // Проверяем состояние двух напоминаний после связанных реплик.
+    @Test
+    fun `reply chain keeps the viewed and moved reminder and rejects another target`() =
+        runBlocking {
+            val harness = traceHarness()
+            val parcel = harness.state.getValue(42)
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            val links = ReminderReplyLinks(store, dialogs, harness.clock)
+            val system =
+                SystemCore { _, path, _, _ ->
+                    if (path == "/usage" || path.endsWith("/quota")) {
+                        RestReply(200, objectJson("""{"exceeded":false}"""))
+                    } else if (path.endsWith("message_id=100")) {
+                        RestReply(200, objectJson("""{"reminder_id":41,"occurrence_local":"2026-12-18T16:00"}"""))
+                    } else {
+                        RestReply(404, objectJson("{}"))
+                    }
+                }
+            val user = requireNotNull(harness.core.findUserByChat(1))
+
+            suspend fun turn(
+                outgoingId: Long,
+                quotedId: Long?,
+                text: String,
+                vararg calls: ToolCall?,
+            ): String {
+                val event = "trace-$outgoingId"
+                store.beginEvent(EventSnapshot(Incoming(event, 1, text), user, null, dialogue = true))
+                val usage = theseus.agent.system.PersistentUsageRecorder(system, theseus.agent.system.OutgoingOperations(store, system))
+                val handler = harness.handler(script(*calls), store, dialogs, system, usage)
+                val reply = requireNotNull(handler.handleReply(1, text, event, quotedId))
+                links.sent(event, 1, outgoingId, reply)
+                return reply.text
+            }
+
+            val get = ToolCall("get", "get_reminder", """{"reminder_id":41}""")
+            val show = ToolCall("show", "assistant_reply", """{"topic":"show_reminder"}""")
+            val list = ToolCall("list", "list_reminders", "{}")
+            assertTrue(turn(90, null, "Покажи список", list).contains("Посылку", ignoreCase = true))
+            assertEquals(42L, dialogs.replyList(1, 90, harness.clock.instant())?.single()?.reminderId)
+            val view = turn(101, 100, "Что это было?", get, show)
+            assertTrue(view.contains("завершено"), view)
+            assertEquals(41L, dialogs.replyTarget(1, 101, harness.clock.instant())?.reminderId)
+            val wrong = ToolCall("wrong", "update_reminder", """{"reminder_id":42,"when":{"date":"2026-12-21"}}""")
+            assertTrue(turn(102, 101, "Перенеси на понедельник", wrong).contains("Уточни"))
+            assertTrue(turn(103, 999, "Перенеси на понедельник", wrong).contains("Не нашёл"))
+            assertTrue(turn(107, 101, "Перенеси «Забрать посылку» на понедельник", get).contains("Уточни"))
+            assertTrue(turn(114, 101, "Перенеси посылку на завтра", get).contains("Уточни"))
+            assertFalse(turn(108, 101, "Перенеси на понедельник", show).contains("завершено"))
+            val ask = ToolCall("ask", "assistant_reply", """{"topic":"missing_time"}""")
+            turn(109, 101, "Перенеси", ask)
+            assertEquals(41L, dialogs.replyTarget(1, 109, harness.clock.instant())?.reminderId)
+            assertEquals(parcel, harness.state.getValue(42))
+
+            val noAction = turn(106, 101, "Перенеси на понедельник", get, null)
+            assertFalse(noAction.contains("завершено"), noAction)
+            assertEquals(null, dialogs.replyTarget(1, 106, harness.clock.instant()))
+
+            val move = ToolCall("move", "update_reminder", """{"reminder_id":41,"when":{"date":"2026-12-21","part_of_day":"morning"}}""")
+            val moved = turn(104, 100, "Перенеси на понедельник утро", get, move)
+            assertTrue(moved.contains("Отложил"), moved)
+            assertEquals(LocalDateTime.of(2026, 12, 21, 9, 0), harness.state.getValue(41).startLocal)
+            assertEquals(41L, dialogs.replyTarget(1, 104, harness.clock.instant())?.reminderId)
+
+            val change = ToolCall("change", "update_reminder", """{"reminder_id":41,"when":{"time":"11:00"}}""")
+            assertTrue(turn(105, 104, "Лучше в 11", change).contains("Изменил"))
+            assertEquals(LocalDateTime.of(2026, 12, 21, 11, 0), harness.state.getValue(41).startLocal)
+            assertEquals(parcel, harness.state.getValue(42))
+
+            turn(110, null, "Покажи актуальный список", list)
+            assertEquals(2, dialogs.replyList(1, 110, harness.clock.instant())?.size)
+            val second = ToolCall("second", "resolve_reference", """{"number":2}""")
+            assertTrue(turn(115, 110, "Вторник утром", second).contains("Укажи номер"))
+            val moveParcel = ToolCall("parcel", "update_reminder", """{"reminder_id":42,"when":{"date":"2026-12-20"}}""")
+            assertTrue(turn(111, 90, "Перенеси на 20 декабря", moveParcel).contains("Изменил"))
+            assertEquals(LocalDateTime.of(2026, 12, 20, 9, 0), harness.state.getValue(42).startLocal)
+            val beforeSearch = harness.state.toMap()
+            val find = ToolCall("find", "find_reminders", """{"query":"пачки трейсов","include_done":true}""")
+            assertTrue(turn(112, 999, "Перенеси пачки трейсов на 22 декабря", find).contains("Выбери номер"))
+            assertEquals(beforeSearch, harness.state)
+            val proposed = requireNotNull(dialogs.replyList(1, 112, harness.clock.instant()))
+            val selected = proposed.indexOfFirst { it.reminderId == 41L } + 1
+            assertTrue(selected > 0)
+            val number = ToolCall("number", "resolve_reference", """{"number":$selected}""")
+            val finalMove = ToolCall("final", "update_reminder", """{"reminder_id":41,"when":{"date":"2026-12-22","time":"11:00"}}""")
+            assertTrue(turn(113, 112, "Пункт $selected, перенеси на 22 декабря в 11", number, finalMove).contains("Изменил"))
+            assertEquals(LocalDateTime.of(2026, 12, 22, 11, 0), harness.state.getValue(41).startLocal)
+            assertEquals(beforeSearch.getValue(42), harness.state.getValue(42))
+        }
+
+    @Test fun `explicit search can move a completed reminder without including it in ordinary search`() =
+        runBlocking {
+            val harness = traceHarness()
+            val plain = harness.core.callTool(1, "find_reminders", objectJson("""{"query":"пачки трейсов"}"""))
+            assertFalse(plain.text.contains("Проверить пачки трейсов"), plain.text)
+            val response =
+                harness.run(
+                    script(
+                        ToolCall("find", "find_reminders", """{"query":"пачки трейсов","include_done":true}"""),
+                        ToolCall("move", "update_reminder", """{"reminder_id":41,"when":{"date":"2026-12-21"}}"""),
+                    ),
+                )
+            assertTrue(response!!.text.contains("Отложил"), response.text)
+            assertEquals(LocalDateTime.of(2026, 12, 21, 9, 0), harness.state.getValue(41).startLocal)
+        }
+
+    @Test fun `snoozing a delivery by reply preserves the recurring schedule`() =
+        runBlocking {
+            val case =
+                objectJson(
+                    """{"id":"recurring-delivery-reply","fixture":"cat_reply","input":"Напомни ещё раз вечером",
+                    "reply_to":{"reminder_id":31,"occurrence_local":"2026-11-02T10:00"},"expect":{"calls":[]}}""",
+                )
+            val harness = EvalHarness(data(), case)
+            val before = harness.state.getValue(31)
+            val series = ToolCall("series", "update_reminder", """{"reminder_id":31,"scope":"series","recurrence":{"time":"19:00"}}""")
+            val rejected = requireNotNull(harness.run(script(series)))
+            assertTrue(rejected.text.contains("Уточни"), rejected.text)
+            assertEquals(before, harness.state.getValue(31))
+            val snooze = ToolCall("snooze", "snooze_reminder", """{"reminder_id":31,"when":{"part_of_day":"evening"}}""")
+            val response = requireNotNull(harness.run(script(snooze)))
+            val after = harness.state.getValue(31)
+            assertTrue(response.text.contains("Отложил"), response.text)
+            assertEquals(before.recurrenceRule, after.recurrenceRule)
+            assertEquals(before.startLocal, after.startLocal)
+            assertTrue(after.snoozedUntil != null)
+        }
+
+    @Test fun `another notification by hour can reactivate a completed reminder without moving another target`() =
+        runBlocking {
+            val case =
+                objectJson(
+                    """{"id":"done-hour-reply","fixture":"trace_reply","input":"Напомни ещё раз в 11",
+                    "context":{"now_local":"2026-12-18T18:00"},
+                    "reply_to":{"reminder_id":41,"occurrence_local":"2026-12-18T16:00"},"expect":{"calls":[]}}""",
+                )
+            val harness = EvalHarness(data(), case)
+            val parcel = harness.state.getValue(42)
+            val snooze = ToolCall("again", "snooze_reminder", """{"reminder_id":41,"when":{"time":"11:00"}}""")
+            val reply = requireNotNull(harness.run(script(snooze)))
+            assertTrue(reply.text.contains("Отложил"), reply.text)
+            assertEquals(LocalDateTime.of(2026, 12, 19, 11, 0), harness.state.getValue(41).startLocal)
+            assertEquals(parcel, harness.state.getValue(42))
+        }
+
+    @Test fun `reply to a deleted reminder reports unavailability before model inference`() =
+        runBlocking {
+            val case =
+                objectJson(
+                    """{"id":"deleted-delivery-reply","fixture":"trace_reply","input":"Перенеси на понедельник",
+                    "reply_to":{"reminder_id":41,"occurrence_local":"2026-12-18T16:00"},"expect":{"calls":[]}}""",
+                )
+            val harness = EvalHarness(data(), case)
+            val deleted = harness.state.getValue(41).copy(status = theseus.core.domain.reminder.ReminderStatus.DELETED)
+            harness.state[41] = deleted
+            val result = requireNotNull(harness.run(script()))
+            assertTrue(result.text.contains("недоступно"), result.text)
+            assertEquals(deleted, harness.state.getValue(41))
+        }
+
+    private fun traceHarness() =
+        EvalHarness(
+            data(),
+            objectJson(
+                """{"id":"trace-reply-test","fixture":"trace_reply","input":"пачки трейсов — в понедельник",
+                    "context":{"now_local":"2026-12-18T18:00"},"expect":{"calls":[]}}""",
+            ),
+        )
+
+    private fun script(vararg calls: ToolCall?): LlmClient =
+        object : LlmClient {
+            private val responses = calls.iterator()
+            private val usage = theseus.agent.llm.LlmUsage(100, 10, costUsd = "0.001")
+
+            override suspend fun complete(request: LlmRequest): LlmResponse {
+                if (request.role == "summary") {
+                    return LlmResponse(ChatMessage(Role.ASSISTANT, "Обсуждались трейсы и посылка."), "fake", usage)
+                }
+                val call = responses.next()
+                return LlmResponse(ChatMessage(Role.ASSISTANT, null, listOfNotNull(call)), "fake", usage)
+            }
+        }
+
     @Test fun `reply changing only time preserves original date through agent and real core`() =
         runBlocking {
             val case =
@@ -80,7 +271,7 @@ class EvalRunnerTest {
 
     @Test fun `all fixture contexts initialize actual core without network`() {
         val data = data()
-        assertEquals(121, data.cases.size)
+        assertEquals(126, data.cases.size)
         data.cases.forEach { EvalHarness(data, it) }
     }
 

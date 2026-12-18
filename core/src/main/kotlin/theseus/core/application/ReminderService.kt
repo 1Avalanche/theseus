@@ -232,10 +232,18 @@ class ReminderService(
     suspend fun search(
         userId: Long,
         query: String,
+        includeDone: Boolean = false,
     ): ReminderList =
         atomic(userId) {
             if (query.isBlank() || query.length > MAX_TEXT_LENGTH) invalid()
-            val rows = active(userId).sortedByDescending { duplicates.similarity(query, it.text) }
+            val eligible =
+                setOf(ReminderStatus.ACTIVE, ReminderStatus.PAUSED) +
+                    if (includeDone) setOf(ReminderStatus.DONE) else emptySet()
+            val rows =
+                reminders
+                    .list(userId)
+                    .filter { it.status in eligible && (it.status != ReminderStatus.DONE || it.recurrenceRule == null) }
+                    .sortedByDescending { duplicates.similarity(query, it.text) }
             ReminderList(rows.take(FIND_LIMIT), null, truncated = rows.size > FIND_LIMIT)
         }
 

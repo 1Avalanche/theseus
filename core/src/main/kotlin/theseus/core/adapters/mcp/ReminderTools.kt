@@ -116,8 +116,8 @@ class ReminderTools(
             "create_reminder" -> create(user, args, confirmation)
             "list_reminders" -> list(user, args)
             "find_reminders" -> {
-                checkFields(args, setOf("query"))
-                val found = reminders.search(user, args.string("query"))
+                checkFields(args, setOf("query", "include_done"))
+                val found = reminders.search(user, args.string("query"), args.bool("include_done", false))
                 buildJsonObject {
                     put("candidates", JsonArray(found.reminders.map(ReminderView::of)))
                     if (found.truncated) put("truncated", true)

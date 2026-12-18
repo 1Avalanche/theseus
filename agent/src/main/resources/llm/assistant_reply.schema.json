@@ -19,9 +19,10 @@
         "unclassified",
         "invalid_time",
         "time_in_past",
-        "missing_text"
+        "missing_text",
+        "show_reminder"
       ],
-      "description": "introduction — общий рассказ; about — конкретно о себе/фамилии; unclassified — нет задачи; invalid_time — неверный час или «15 вечера»."
+      "description": "introduction — рассказ; about — вопрос о себе; unclassified — нет задачи; invalid_time — неверный час; show_reminder — показать прочитанную карточку."
     }
   },
   "required": [

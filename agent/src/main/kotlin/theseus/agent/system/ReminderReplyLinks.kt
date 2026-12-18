@@ -1,10 +1,12 @@
 package theseus.agent.system
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import theseus.agent.dialog.DialogStore
+import theseus.agent.dialog.ListReference
 import theseus.agent.dialog.ReminderReplyTarget
 import java.time.Clock
 import java.time.ZoneId
@@ -27,25 +29,67 @@ class ReminderReplyLinks(
         val event = store.findEvent(eventId) ?: return
         val user = event.snapshot.user ?: return
         if (user.chatId != chatId || event.snapshot.input.chatId != chatId) return
+        val now = clock.instant()
+        val callback = event.snapshot.input.callback
+        if (callback?.startsWith("snz:") == true) {
+            snoozeTarget(user.id, eventId)?.let {
+                dialogs.rememberReplyList(user.id, messageId, listOf(it), now)
+            }
+            return
+        }
         val source = source(event, user.id) ?: return
-        val target = resolvedTarget(user.id, store.eventOperations(source)) ?: return
-        dialogs.rememberReply(user.id, messageId, target, clock.instant())
+        val operations = store.eventOperations(source)
+        val target = resolvedTarget(user.id, operations, reply.text)
+        if (target != null) {
+            dialogs.rememberReply(user.id, messageId, target, now)
+        } else {
+            view(user.id, operations, reply.text)?.get("references")?.let {
+                val items = Json.decodeFromJsonElement(kotlinx.serialization.builtins.ListSerializer(ListReference.serializer()), it)
+                if (items.isNotEmpty()) dialogs.rememberReplyList(user.id, messageId, items, now)
+            }
+        }
+    }
+
+    private suspend fun snoozeTarget(
+        userId: Long,
+        eventId: String,
+    ): ListReference? {
+        val (operation, result) = store.eventOperations(eventId).singleOrNull() ?: return null
+        if (operation.userId != userId || operation.method != "POST" || result?.successful != true) return null
+        val id = (result.body["reminder_id"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+        return id?.takeIf { it > 0 }?.let(::ListReference)
     }
 
     private fun resolvedTarget(
         userId: Long,
         operations: List<Pair<Outgoing, RestReply?>>,
+        replyText: String,
     ): ReminderReplyTarget? {
         if (operations.any { it.first.method == "CONFIRM" }) return null
         val calls = operations.filter { it.first.method == "MCP" }
-        if (calls.isEmpty()) return null
+        if (calls.isEmpty()) return view(userId, operations, replyText)?.let(::target)
         val targets =
             calls
                 .map { (operation, result) ->
                     if (operation.userId != userId || operation.path !in TARGET_TOOLS || result?.successful != true) return null
+                    if (result.body.value("status") !in SUCCESS_STATUSES) return null
                     target(result.body) ?: return null
                 }.distinct()
         return targets.singleOrNull()
+    }
+
+    private fun view(
+        userId: Long,
+        operations: List<Pair<Outgoing, RestReply?>>,
+        text: String,
+    ): JsonObject? {
+        val (operation, result) =
+            operations
+                .filterNot { (op, _) -> op.method == "POST" && op.path == "/usage" && op.userId == userId }
+                .singleOrNull() ?: return null
+        return result?.body?.takeIf {
+            operation.method == "REPLY_VIEW" && operation.userId == userId && result.successful && it.value("reply_text") == text
+        }
     }
 
     private suspend fun source(
@@ -61,7 +105,6 @@ class ReminderReplyLinks(
     }
 
     private fun target(result: JsonObject): ReminderReplyTarget? {
-        if (result.value("status") !in SUCCESS_STATUSES) return null
         val reminder = result["reminder"] as? JsonObject ?: return null
         val id = (reminder["id"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it > 0 } ?: return null
         val kind = (reminder["kind"] as? JsonPrimitive)?.contentOrNull ?: return null

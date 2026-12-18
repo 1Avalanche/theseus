@@ -194,10 +194,20 @@ internal class EvalHarness(
                 clock.instant(),
             )
         }
-        val store = InMemoryAgentStore()
+        val system = SystemCore { _, _, _, _ -> RestReply(200, reply ?: JsonObject(emptyMap())) }
+        return handler(llm, InMemoryAgentStore(), dialogs, system)
+            .handleReply(1, case.string("input"), case.string("id"), reply?.let { 1L })
+    }
+
+    fun handler(
+        llm: LlmClient,
+        store: InMemoryAgentStore,
+        dialogs: FakeDialogs,
+        system: SystemCore,
+        usage: theseus.agent.system.UsageRecorder = theseus.agent.system.NoUsageRecorder,
+    ): MessageHandler {
         val renderer = ReplyRenderer(texts)
         val actions = ReminderActions(core, store, McpOperations(store, core), renderer, texts, clock)
-        val system = SystemCore { _, _, _, _ -> RestReply(200, reply ?: JsonObject(emptyMap())) }
         return MessageHandler(
             core,
             llm,
@@ -208,7 +218,8 @@ internal class EvalHarness(
             actions = actions,
             dialogs = dialogs,
             systemCore = system,
-        ).handleReply(1, case.string("input"), case.string("id"), reply?.let { 1L })
+            usage = usage,
+        )
     }
 }
 

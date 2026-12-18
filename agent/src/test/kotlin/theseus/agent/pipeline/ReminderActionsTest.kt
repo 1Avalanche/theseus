@@ -355,9 +355,12 @@ class ReminderActionsTest {
             core.requiresSeriesReset = true
             val interruptedStore =
                 object : AgentStore by store {
-                    override suspend fun beginOperation(operation: Outgoing): Pair<Outgoing, RestReply?> {
+                    override suspend fun beginOperation(
+                        operation: Outgoing,
+                        completed: RestReply?,
+                    ): Pair<Outgoing, RestReply?> {
                         check(operation.method != "CONFIRM") { "Сбой перед сохранением карточки" }
-                        return store.beginOperation(operation)
+                        return store.beginOperation(operation, completed)
                     }
                 }
             val interrupted =

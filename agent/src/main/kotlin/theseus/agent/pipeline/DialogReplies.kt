@@ -34,6 +34,7 @@ class DialogReplies(
             "missing_text" to "reply.missing_text",
             "choose_reminder" to "reply.choose_reminder",
             "missing_time" to "reply.missing_time",
+            "show_reminder" to "reply.unclassified",
         )
 
     val definition =

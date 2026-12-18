@@ -143,25 +143,15 @@ class JdbcAgentStore(
         }
     }
 
-    override suspend fun beginOperation(operation: Outgoing): Pair<Outgoing, RestReply?> =
+    override suspend fun beginOperation(
+        operation: Outgoing,
+        completed: RestReply?,
+    ): Pair<Outgoing, RestReply?> =
         pool.tx { connection ->
             if (connection.isErased("OPERATION", operation.eventKey)) {
                 return@tx operation to RestReply(410, Json.parseToJsonElement("""{"error":{"code":"user_erased"}}""").jsonObject)
             }
-            connection
-                .prepareStatement(
-                    """insert into outgoing_operations(id,event_key,user_id,method,path,request_encrypted,created_at)
-            values (?,?,?,?,?,?,?) on conflict(event_key) do nothing""",
-                ).use {
-                    it.setObject(1, operation.id)
-                    it.setString(2, operation.eventKey)
-                    it.setObject(3, operation.userId)
-                    it.setString(4, operation.method)
-                    it.setString(5, operation.path)
-                    it.setString(6, cipher.encrypt("request:${operation.id}", operation.body.toString()))
-                    it.setObject(7, clock.instant().atOffset(ZoneOffset.UTC))
-                    it.executeUpdate()
-                }
+            insertOperation(connection, operation, completed)
             if (operation.method == "CONFIRM") {
                 val kind =
                     when (operation.path) {
@@ -202,6 +192,31 @@ class JdbcAgentStore(
                 }
             }
         }
+
+    private fun insertOperation(
+        connection: Connection,
+        operation: Outgoing,
+        completed: RestReply?,
+    ) {
+        connection
+            .prepareStatement(
+                """insert into outgoing_operations(id,event_key,user_id,method,path,request_encrypted,created_at,
+                    response_status,response_encrypted,completed_at)
+        values (?,?,?,?,?,?,?,?,?,?) on conflict(event_key) do nothing""",
+            ).use {
+                it.setObject(1, operation.id)
+                it.setString(2, operation.eventKey)
+                it.setObject(3, operation.userId)
+                it.setString(4, operation.method)
+                it.setString(5, operation.path)
+                it.setString(6, cipher.encrypt("request:${operation.id}", operation.body.toString()))
+                it.setObject(7, clock.instant().atOffset(ZoneOffset.UTC))
+                it.setObject(8, completed?.status)
+                it.setString(9, completed?.let { reply -> cipher.encrypt("response:${operation.id}", reply.body.toString()) })
+                it.setObject(10, completed?.let { clock.instant().atOffset(ZoneOffset.UTC) })
+                it.executeUpdate()
+            }
+    }
 
     override suspend fun finishOperation(
         id: UUID,
