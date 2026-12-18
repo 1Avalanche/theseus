@@ -22,12 +22,131 @@ import theseus.agent.system.Incoming
 import theseus.agent.system.ReminderReplyLinks
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
+import theseus.agent.system.finishWithParts
+import theseus.agent.system.replyParts
 import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDateTime
 
 class EvalRunnerTest {
+    @Test fun `tomorrow morning creates through core without a model round`() =
+        runBlocking {
+            val harness = traceHarness("2026-12-18T23:59")
+            val handler = harness.handler(script(), InMemoryAgentStore(), FakeDialogs(), SystemCore { _, _, _, _ -> error("REST") })
+            val reply = requireNotNull(handler.handleReply(1, "напомни сходить в озон завтра утром", "ozon", null))
+            assertTrue(reply.text.contains("завтра в 09:00"), reply.text)
+            assertEquals(
+                LocalDateTime.of(2026, 12, 19, 9, 0),
+                harness.state.values
+                    .single { it.text.equals("сходить в озон", true) }
+                    .startLocal,
+            )
+        }
+
+    @Test fun `reply to a delivered one time reminder uses confirmation with the quoted id`() =
+        runBlocking {
+            val harness = traceHarness()
+            val original = harness.state.toMap()
+            val handler =
+                harness.handler(
+                    script(),
+                    InMemoryAgentStore(),
+                    FakeDialogs(),
+                    SystemCore { _, _, _, _ -> RestReply(200, objectJson("""{"reminder_id":42,"occurrence_local":"2026-12-18T16:00"}""")) },
+                )
+            val reply = requireNotNull(handler.handleReply(1, "удали вообще", "remove-parcel", 100))
+            assertTrue(reply.text.contains("Забрать посылку"), reply.text)
+            assertEquals(
+                "Удалить",
+                reply.buttons
+                    .flatten()
+                    .first()
+                    .text,
+            )
+            assertEquals(original, harness.state)
+        }
+
+    @Test fun `series clarification remains bound to the reminder`() =
+        runBlocking {
+            val harness =
+                EvalHarness(data(), objectJson("""{"id":"series-delete","fixture":"base","input":"удали","expect":{"calls":[]}}"""))
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            val user = requireNotNull(harness.core.findUserByChat(1))
+            val original = harness.state.toMap()
+            val system = SystemCore { _, _, _, _ -> RestReply(200, objectJson("""{"reminder_id":12}""")) }
+            val handler = harness.handler(script(), store, dialogs, system)
+            store.beginEvent(EventSnapshot(Incoming("series-question", 1, "удали"), user, null, dialogue = true))
+            val question = requireNotNull(handler.handleReply(1, "удали", "series-question", 99))
+            assertTrue(question.text.contains("всю серию"), question.text)
+            ReminderReplyLinks(store, dialogs, harness.clock).sent("series-question", 1, 200, question)
+            assertEquals(12L, dialogs.replyTarget(1, 200, harness.clock.instant())?.reminderId)
+            val confirmation = requireNotNull(handler.handleReply(1, "удали всю серию", "series-confirm", 200))
+            assertTrue(confirmation.buttons.isNotEmpty(), confirmation.text)
+            assertTrue(confirmation.text.contains("Выпить таблетки"), confirmation.text)
+            assertEquals(original, harness.state)
+        }
+
+    @Test fun `completed creation in history cannot execute alongside current request or alone`() =
+        runBlocking {
+            val harness = traceHarness()
+            val original = harness.state.toMap()
+            val stale =
+                ToolCall("old", "create_reminder", """{"text":"Проверить пачки трейсов","when":{"after":{"minutes":2}}}""")
+            val parcel =
+                ToolCall("parcel", "create_reminder", """{"text":"Забрать посылку","when":{"after":{"days":1},"time":"09:00"}}""")
+            for ((index, calls) in listOf(listOf(stale), listOf(stale, parcel)).withIndex()) {
+                val dialogs = FakeDialogs()
+                val now = harness.clock.instant()
+                dialogs.append(1, 1, "old", Role.USER, "Напомни проверить пачки трейсов через 2 минуты", now)
+                dialogs.append(1, 1, "old", Role.ASSISTANT, "Поставил: «Проверить пачки трейсов» — сегодня в 16:00.", now)
+                val handler = harness.handler(batchModel(calls), InMemoryAgentStore(), dialogs, unusedSystem)
+                val reply = requireNotNull(handler.handleReply(1, "Напомни забрать посылку в 09:00", "new-$index", null))
+                assertTrue(reply.text.contains("Уточни"), reply.text)
+                assertEquals(original, harness.state)
+            }
+        }
+
+    @Test fun `intentional batch keeps duplicate and created messages separate after persistence`() =
+        runBlocking {
+            val harness = traceHarness()
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            val text = "Напомни забрать посылку и купить хлеб завтра в 09:00"
+            val user = requireNotNull(harness.core.findUserByChat(1))
+            store.beginEvent(EventSnapshot(Incoming("batch", 1, text), user, null, dialogue = true))
+
+            fun create(
+                id: String,
+                title: String,
+            ): ToolCall = ToolCall(id, "create_reminder", """{"text":"$title","when":{"date":"2026-12-19","time":"09:00"}}""")
+
+            val handler =
+                harness.handler(
+                    batchModel(listOf(create("parcel", "Забрать посылку"), create("bread", "Купить хлеб"))),
+                    store,
+                    dialogs,
+                    SystemCore { _, _, _, _ -> error("REST") },
+                )
+            val reply = requireNotNull(handler.handleReply(1, text, "batch", null))
+            store.finishWithParts("batch", reply)
+            val snapshot = Json.decodeFromString<theseus.agent.system.BotReply>(Json.encodeToString(reply))
+            assertTrue(snapshot.parts.isEmpty())
+            val (duplicate, success) = store.replyParts("batch", snapshot)
+            assertTrue(duplicate.reply.text.contains("посылку", true))
+            assertTrue(duplicate.reply.buttons.isNotEmpty())
+            assertTrue(success.reply.text.contains("Купить хлеб"))
+            assertTrue(success.reply.buttons.isEmpty())
+            ReminderReplyLinks(store, dialogs, harness.clock).sent("batch", 1, 200, success.reply, success.operationKey)
+            assertEquals(
+                harness.state.values
+                    .single { it.text == "Купить хлеб" }
+                    .id,
+                dialogs.replyTarget(1, 200, harness.clock.instant())?.reminderId,
+            )
+        }
+
     @Suppress("LongMethod") // Проверяем состояние двух напоминаний после связанных реплик.
     @Test
     fun `reply chain keeps the viewed and moved reminder and rejects another target`() =
@@ -189,14 +308,22 @@ class EvalRunnerTest {
             assertEquals(deleted, harness.state.getValue(41))
         }
 
-    private fun traceHarness() =
+    private fun traceHarness(nowLocal: String = "2026-12-18T18:00") =
         EvalHarness(
             data(),
             objectJson(
                 """{"id":"trace-reply-test","fixture":"trace_reply","input":"пачки трейсов — в понедельник",
-                    "context":{"now_local":"2026-12-18T18:00"},"expect":{"calls":[]}}""",
+                    "context":{"now_local":"$nowLocal"},"expect":{"calls":[]}}""",
             ),
         )
+
+    private val unusedSystem = SystemCore { _, _, _, _ -> error("Неожиданный вызов REST") }
+
+    private fun batchModel(calls: List<ToolCall>): LlmClient =
+        object : LlmClient {
+            override suspend fun complete(request: LlmRequest): LlmResponse =
+                LlmResponse(ChatMessage(Role.ASSISTANT, null, calls), "fake", null)
+        }
 
     private fun script(vararg calls: ToolCall?): LlmClient =
         object : LlmClient {

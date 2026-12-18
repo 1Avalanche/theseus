@@ -18,13 +18,17 @@ import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.postgresql.PostgreSQLContainer
 import theseus.agent.core.CoreUser
 import theseus.agent.system.BotReply
+import theseus.agent.system.Button
 import theseus.agent.system.EventSnapshot
 import theseus.agent.system.Incoming
 import theseus.agent.system.Outgoing
 import theseus.agent.system.OutgoingOperations
+import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.ZoneProposal
+import theseus.agent.system.finishWithParts
+import theseus.agent.system.replyParts
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -33,6 +37,30 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `reply parts persist separately and are erased with the user`() =
+        runTest {
+            val id = "mixed-reply"
+            val user = CoreUser(990, 9990, "active", "Анна", "female", "UTC")
+            val parts =
+                listOf(
+                    ReplyPart(BotReply("Создать ещё одно?", listOf(listOf(Button("Создать", "rem:yes:test"))))),
+                    ReplyPart(BotReply("Поставил: «Купить хлеб»."), "$id:tool:1"),
+                )
+            store(pool()).use { journal ->
+                journal.beginEvent(EventSnapshot(Incoming(id, user.chatId), user, null, dialogue = true))
+                val reply = BotReply(parts.joinToString("\n") { it.reply.text }, parts.flatMap { it.reply.buttons }, parts = parts)
+                journal.finishWithParts(id, reply)
+            }
+            store(pool()).use { journal ->
+                val snapshot = requireNotNull(journal.findEvent(id)?.reply)
+                assertTrue(snapshot.parts.isEmpty())
+                assertEquals(parts, journal.replyParts(id, snapshot))
+                assertFalse(journal.pendingOperations().any { it.eventKey == "$id:reply-parts" })
+                journal.eraseUser(user.id, user.chatId, emptyList())
+                assertTrue(journal.eventOperations(id).isEmpty())
+            }
+        }
+
     @Test fun `legacy delete clears only completed user lists without a session or message link`() =
         runTest {
             val now = clock.instant()

@@ -116,15 +116,22 @@ internal data class ReplyReference(
     fun allows(
         call: ToolCall,
         question: String,
-    ): Boolean {
-        if (call.name == "create_reminder") return false
-        if (call.name !in TARGET_CHANGES && (call.name != "get_reminder" || id == null)) return true
-        val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull() ?: return false
-        return id != null &&
-            args.numericId("reminder_id") == id &&
-            args.value("scope") !in setOf("all", "selected") &&
-            !hasConflictingTitle(question) &&
-            allowsScope(call.name, args, question)
+    ): Boolean = rejection(call, question) == null
+
+    fun rejection(
+        call: ToolCall,
+        question: String,
+    ): String? {
+        if (call.name == "create_reminder") return "creation_in_reply"
+        if (call.name !in TARGET_CHANGES && (call.name != "get_reminder" || id == null)) return null
+        val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull() ?: return "invalid_arguments"
+        return when {
+            args.value("scope") in setOf("all", "selected") || "reminder_ids" in args -> "bulk_scope_blocked"
+            id == null || args.numericId("reminder_id") != id -> "target_mismatch"
+            hasConflictingTitle(question) -> "title_conflict"
+            !allowsScope(call.name, args, question) -> "scope_conflict"
+            else -> null
+        }
     }
 
     private fun hasConflictingTitle(question: String): Boolean {

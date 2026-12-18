@@ -9,7 +9,8 @@
       "type": "object",
       "properties": {
         "date": {
-          "type": "string"
+          "type": "string",
+          "description": "YYYY-MM-DD. Завтра — after.days=1."
         },
         "time": {
           "type": "string"

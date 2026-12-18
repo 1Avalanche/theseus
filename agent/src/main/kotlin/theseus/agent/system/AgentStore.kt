@@ -1,6 +1,7 @@
 package theseus.agent.system
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonObject
 import theseus.agent.core.CoreUser
 import java.util.UUID
@@ -37,6 +38,7 @@ data class BotReply(
     val buttons: List<List<Button>> = emptyList(),
     val adminNotice: String? = null,
     val clearKeyboardMessageId: Long? = null,
+    @Transient val parts: List<ReplyPart> = emptyList(),
 )
 
 @Serializable

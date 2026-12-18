@@ -16,7 +16,9 @@ import theseus.agent.system.Button
 import theseus.agent.system.Incoming
 import theseus.agent.system.McpOperations
 import theseus.agent.system.Outgoing
+import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
+import theseus.agent.system.combineReminderReplies
 import theseus.agent.system.value
 import theseus.agent.texts.Texts
 import java.time.Clock
@@ -332,34 +334,36 @@ class ReminderActions(
         val cardSources = stored.filter { it.first.method == "CONFIRM" }.map { it.first.eventKey.removeSuffix(":card") }.toSet()
         val replies =
             stored.mapNotNull { (operation, result) ->
-                when (operation.method) {
-                    "CONFIRM" -> result?.let { BotReply(it.body.value("text")) } ?: renderCard(user, operation)
-                    "MCP" -> {
-                        if (result == null) throw theseus.agent.system.UncertainMcpException()
-                        if (operation.eventKey in cardSources) return@mapNotNull null
-                        val execution =
-                            if (result.body.value("status") in setOf("possible_duplicate", "confirmation_required") ||
-                                (result.body["error"] as? JsonObject)?.value("code") == "confirmation_required"
-                            ) {
-                                execute(user, operation.path, operation.body.getValue("arguments").jsonObject, operation.eventKey)
-                            } else {
-                                ReminderExecution(ToolResult(result.body.toString(), !result.successful))
-                            }
-                        execution.reply ?: execution.result?.let {
-                            val rendered =
-                                if (it.isError) {
-                                    null
+                val reply =
+                    when (operation.method) {
+                        "CONFIRM" -> result?.let { BotReply(it.body.value("text")) } ?: renderCard(user, operation)
+                        "MCP" -> {
+                            if (result == null) throw theseus.agent.system.UncertainMcpException()
+                            if (operation.eventKey in cardSources) return@mapNotNull null
+                            val execution =
+                                if (result.body.value("status") in setOf("possible_duplicate", "confirmation_required") ||
+                                    (result.body["error"] as? JsonObject)?.value("code") == "confirmation_required"
+                                ) {
+                                    execute(user, operation.path, operation.body.getValue("arguments").jsonObject, operation.eventKey)
                                 } else {
-                                    renderer.render(operation.path, it.text, ZoneId.of(requireNotNull(user.timezone)), clock.instant())
+                                    ReminderExecution(ToolResult(result.body.toString(), !result.successful))
                                 }
-                            BotReply(rendered ?: texts.get("reply.unconfirmed"))
+                            execution.reply ?: execution.result?.let {
+                                val rendered =
+                                    if (it.isError) {
+                                        null
+                                    } else {
+                                        renderer.render(operation.path, it.text, ZoneId.of(requireNotNull(user.timezone)), clock.instant())
+                                    }
+                                BotReply(rendered ?: texts.get("reply.unconfirmed"))
+                            }
                         }
+                        else -> null
                     }
-                    else -> null
-                }
+                reply?.let { ReplyPart(it, operation.eventKey) }
             }
         if (replies.isEmpty()) return null
-        return BotReply(replies.joinToString("\n") { it.text }, replies.flatMap { it.buttons })
+        return combineReminderReplies(replies)
     }
 
     /** Сохраняет связь только для карточки, выбранной итоговым ответом. */
