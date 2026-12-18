@@ -3,6 +3,9 @@
   "properties": {
     "query": {
       "type": "string"
+    },
+    "include_done": {
+      "type": "boolean"
     }
   },
   "required": [

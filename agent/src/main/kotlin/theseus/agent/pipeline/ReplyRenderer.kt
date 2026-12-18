@@ -47,7 +47,7 @@ class ReplyRenderer(
                     null
                 }
             "update_reminder", "snooze_reminder", "pause_reminder", "resume_reminder", "delete_reminder" ->
-                changed(tool, result, zone, now)
+                changed(result, zone, now)
             "get_reminder" -> reminder?.let { item(it, zone, now) }
             "list_reminders", "find_reminders" -> list(result, zone, now)
             else -> null
@@ -55,7 +55,6 @@ class ReplyRenderer(
     }
 
     private fun changed(
-        tool: String,
         result: JsonObject,
         zone: ZoneId,
         now: Instant,
@@ -66,7 +65,7 @@ class ReplyRenderer(
                 "reply.${result.string("status")}",
                 mapOf(
                     "text" to reminder.string("text").orEmpty(),
-                    "when" to (if (tool == "snooze_reminder") snoozed(reminder, zone, now) else schedule(reminder, zone, now)),
+                    "when" to (if (result.string("status") == "snoozed") snoozed(reminder, zone, now) else schedule(reminder, zone, now)),
                 ),
             ) + warnings(result)
         } else {

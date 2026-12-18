@@ -90,7 +90,11 @@ interface AgentStore : UserErasureStore {
         proposal: ZoneProposal?,
     )
 
-    suspend fun beginOperation(operation: Outgoing): Pair<Outgoing, RestReply?>
+    /** Локальный результат можно записать сразу завершённым, без сетевого восстановления. */
+    suspend fun beginOperation(
+        operation: Outgoing,
+        completed: RestReply? = null,
+    ): Pair<Outgoing, RestReply?>
 
     suspend fun findOperation(id: UUID): Pair<Outgoing, RestReply?>?
 

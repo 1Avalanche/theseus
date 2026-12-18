@@ -19,6 +19,47 @@ class JdbcDialogStore(
     private val pool: HikariDataSource,
     private val cipher: JournalCipher,
 ) : DialogStore {
+    override suspend fun rememberReplyList(
+        userId: Long,
+        messageId: Long,
+        items: List<ListReference>,
+        now: Instant,
+    ) {
+        pool.tx { connection ->
+            connection
+                .prepareStatement(
+                    """insert into reminder_reply_lists(user_id,telegram_message_id,items,created_at)
+                    values (?,?,?::jsonb,?) on conflict(user_id,telegram_message_id) do nothing""",
+                ).use {
+                    it.setLong(1, userId)
+                    it.setLong(2, messageId)
+                    it.setString(3, Json.encodeToString(ListSerializer(ListReference.serializer()), items))
+                    it.setObject(4, now.atOffset(ZoneOffset.UTC))
+                    it.executeUpdate()
+                }
+        }
+    }
+
+    override suspend fun replyList(
+        userId: Long,
+        messageId: Long,
+        now: Instant,
+    ): List<ListReference>? =
+        pool.tx { connection ->
+            connection
+                .prepareStatement(
+                    """select items::text from reminder_reply_lists
+                    where user_id=? and telegram_message_id=? and created_at>=?""",
+                ).use {
+                    it.setLong(1, userId)
+                    it.setLong(2, messageId)
+                    it.setObject(3, now.minusSeconds(30 * 86400).atOffset(ZoneOffset.UTC))
+                    it.executeQuery().use { row ->
+                        if (row.next()) Json.decodeFromString(ListSerializer(ListReference.serializer()), row.getString(1)) else null
+                    }
+                }
+        }
+
     override suspend fun rememberReply(
         userId: Long,
         messageId: Long,
@@ -232,6 +273,10 @@ class JdbcDialogStore(
 
     override suspend fun cleanup(now: Instant) =
         pool.tx { connection ->
+            connection.prepareStatement("delete from reminder_reply_lists where created_at<?").use {
+                it.setObject(1, now.minusSeconds(30 * 86400).atOffset(ZoneOffset.UTC))
+                it.executeUpdate()
+            }
             connection.prepareStatement("delete from reminder_message_links where created_at<?").use {
                 it.setObject(1, now.minusSeconds(30 * 86400).atOffset(ZoneOffset.UTC))
                 it.executeUpdate()

@@ -66,8 +66,12 @@ class ConversationMemory(
         text: String,
     ) {
         if (session == null) return
-        val result = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
-        val rows = result["reminders"] as? JsonArray ?: return
+        store.references(session.id, listReferences(text))
+    }
+
+    internal fun listReferences(text: String): List<ListReference> {
+        val result = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return emptyList()
+        val rows = (result["reminders"] ?: result["candidates"]) as? JsonArray ?: return emptyList()
         val occurrences = result["occurrences"] as? JsonArray
         val refs =
             if (occurrences != null) {
@@ -78,7 +82,7 @@ class ConversationMemory(
             } else {
                 rows.map { ListReference(requireNotNull(it.jsonObject["id"]?.jsonPrimitive?.longOrNull)) }
             }
-        store.references(session.id, refs)
+        return refs
     }
 
     suspend fun history(

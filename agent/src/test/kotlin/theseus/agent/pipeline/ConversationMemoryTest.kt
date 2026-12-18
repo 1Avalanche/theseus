@@ -23,6 +23,23 @@ import java.nio.file.Path
 import java.time.Instant
 
 internal class FakeDialogs : DialogStore {
+    private val replyLists = mutableMapOf<Pair<Long, Long>, List<ListReference>>()
+
+    override suspend fun rememberReplyList(
+        userId: Long,
+        messageId: Long,
+        items: List<ListReference>,
+        now: Instant,
+    ) {
+        replyLists.putIfAbsent(userId to messageId, items)
+    }
+
+    override suspend fun replyList(
+        userId: Long,
+        messageId: Long,
+        now: Instant,
+    ) = replyLists[userId to messageId]
+
     val replyTargets = mutableMapOf<Pair<Long, Long>, theseus.agent.dialog.ReminderReplyTarget>()
 
     override suspend fun rememberReply(

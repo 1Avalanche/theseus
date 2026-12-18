@@ -16,6 +16,29 @@ import java.time.ZoneOffset
 import java.util.UUID
 
 class ReminderReplyLinksTest {
+    @Test fun `usage posts do not hide a single view but ambiguous views stay unbound`() =
+        runTest {
+            event("read")
+            val empty = JsonObject(emptyMap())
+
+            suspend fun record(
+                key: String,
+                method: String,
+                path: String,
+                body: JsonObject,
+            ) {
+                store.beginOperation(Outgoing(UUID.randomUUID(), "read:usage:$key", method, path, empty, user.id), RestReply(200, body))
+            }
+            repeat(2) { record("$it:${UUID.randomUUID()}", "POST", "/usage", empty) }
+            val list = Json.parseToJsonElement("""{"reply_text":"Список","references":[{"reminderId":17}]}""").jsonObject
+            record("1:view", "REPLY_VIEW", "get_reminder", list)
+            links.sent("read", user.chatId, 701, BotReply("Список"))
+            assertEquals(17L, dialogs.replyList(user.id, 701, now)?.single()?.reminderId)
+            record("2:view", "REPLY_VIEW", "get_reminder", list)
+            links.sent("read", user.chatId, 702, BotReply("Список"))
+            assertNull(dialogs.replyList(user.id, 702, now))
+        }
+
     private val user = CoreUser(7, 4242, "active", "Анна", "female", "Europe/Moscow")
     private val now = Instant.parse("2026-11-02T07:15:00Z")
     private val clock = Clock.fixed(now, ZoneOffset.UTC)
@@ -99,6 +122,22 @@ class ReminderReplyLinksTest {
             operation("confirmation:$id:execute")
             links.sent("callback-created", user.chatId, 500, BotReply("Поставил"))
             assertEquals(target, dialogs.replyTarget(user.id, 500, now))
+        }
+
+    @Test fun `all snooze buttons bind their successful REST result`() =
+        runTest {
+            for ((index, option) in listOf("15m", "1h", "tmr").withIndex()) {
+                val event = "snooze-$option"
+                event(event, "snz:9:$option")
+                val op = Outgoing(UUID.randomUUID(), "$event:snooze", "POST", "/deliveries/9/snooze", JsonObject(emptyMap()), user.id)
+                store.beginOperation(op)
+                val result = Json.parseToJsonElement("""{"reminder_id":17}""").jsonObject
+                store.finishOperation(op.id, RestReply(200, result))
+                val messageId = 600L + index
+                links.sent(event, user.chatId, messageId, BotReply("Отложил"))
+                assertEquals(17L, dialogs.replyList(user.id, messageId, now)?.single()?.reminderId)
+                assertNull(dialogs.replyList(99, messageId, now))
+            }
         }
 
     private data class Case(

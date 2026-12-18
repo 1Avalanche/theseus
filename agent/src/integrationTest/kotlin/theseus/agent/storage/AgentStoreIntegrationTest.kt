@@ -33,6 +33,58 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `legacy delete clears only completed user lists without a session or message link`() =
+        runTest {
+            val now = clock.instant()
+            val items = listOf(theseus.agent.dialog.ListReference(42))
+            store(pool()).use { journal ->
+                val empty = JsonObject(emptyMap())
+
+                suspend fun record(
+                    path: String,
+                    status: Int,
+                ) {
+                    val id = UUID.randomUUID()
+                    journal.beginOperation(Outgoing(id, "legacy-$id", "POST", path, empty, null))
+                    journal.finishOperation(id, RestReply(status, empty))
+                }
+                for (id in listOf(980L, 981L)) journal.dialogs.rememberReplyList(id, 812, items, now)
+                record("/users/980/hard-delete", 200)
+                record("/users/980/hard-delete/complete", 409)
+                assertEquals(items, journal.dialogs.replyList(980, 812, now))
+                record("/users/980/hard-delete/complete", 200)
+                assertEquals(null, journal.dialogs.replyList(980, 812, now))
+                assertEquals(items, journal.dialogs.replyList(981, 812, now))
+            }
+        }
+
+    @Test fun `quoted list survives restart and expires independently of the session`() =
+        runTest {
+            val now = clock.instant()
+            val expected = listOf(theseus.agent.dialog.ListReference(42, "2026-11-18T09:00"), theseus.agent.dialog.ListReference(17))
+            store(pool()).use { it.dialogs.rememberReplyList(978, 812, expected, now) }
+            store(pool()).use {
+                assertEquals(expected, it.dialogs.replyList(978, 812, now))
+                assertEquals(null, it.dialogs.replyList(99, 812, now))
+                assertEquals(null, it.dialogs.replyList(978, 812, now.plusSeconds(31L * 86400)))
+            }
+        }
+
+    @Test fun `completed reply view survives restart without a pending network operation`() =
+        runTest {
+            val id = UUID.randomUUID()
+            val event = "reply-view-$id"
+            val result = RestReply(200, Json.parseToJsonElement("""{"reply_text":"Завершено"}""").jsonObject)
+            val operation = Outgoing(id, "$event:card", "REPLY_VIEW", "get_reminder", JsonObject(emptyMap()), 977)
+            store(pool()).use { journal ->
+                assertEquals(operation to result, journal.beginOperation(operation, result))
+            }
+            store(pool()).use { journal ->
+                assertEquals(listOf(operation to result), journal.eventOperations(event))
+                assertFalse(journal.pendingOperations().any { it.id == id })
+            }
+        }
+
     @Test fun `future dialog role stays stored while known history remains readable`() =
         runTest {
             val saved = pool()

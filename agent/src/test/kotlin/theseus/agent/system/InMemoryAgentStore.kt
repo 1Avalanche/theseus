@@ -47,11 +47,14 @@ class InMemoryAgentStore : AgentStore {
         }
     }
 
-    override suspend fun beginOperation(operation: Outgoing): Pair<Outgoing, RestReply?> =
+    override suspend fun beginOperation(
+        operation: Outgoing,
+        completed: RestReply?,
+    ): Pair<Outgoing, RestReply?> =
         if (operation.eventKey in erasedOperations) {
             operation to RestReply(410, Json.parseToJsonElement("""{"error":{"code":"user_erased"}}""").jsonObject)
         } else {
-            operations.getOrPut(operation.eventKey) { operation to null }
+            operations.getOrPut(operation.eventKey) { operation to completed }
         }
 
     override suspend fun finishOperation(

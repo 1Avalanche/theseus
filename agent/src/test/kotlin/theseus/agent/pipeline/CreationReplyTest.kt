@@ -45,7 +45,14 @@ class CreationReplyTest {
             val dialogs = FakeDialogs()
             dialogs.rememberReply(user.id, 777, theseus.agent.dialog.ReminderReplyTarget(17, "one_time", "Europe/Moscow"), now)
             val core =
-                FakeCore(mapOf(user.chatId to user)).apply {
+                FakeCore(
+                    mapOf(user.chatId to user),
+                    ToolResult(
+                        """{"reminder":{"id":17,"kind":"one_time","status":"active","text":"Тест","timezone":"Europe/Moscow",
+                            "schedule":{"at_local":"2026-11-16T09:00"}}}""",
+                        false,
+                    ),
+                ).apply {
                     specifications = productionTools().map { ToolSpec(it.name, it.description, it.parameters) }
                 }
             val llm =
@@ -73,7 +80,7 @@ class CreationReplyTest {
                 )
             val reply = handler.handleReply(user.chatId, "перенеси на 15 вечера", "invalid-hour", 777)!!
             assertEquals(texts.get("reply.error.invalid_time"), reply.text)
-            assertTrue(core.calls.isEmpty())
+            assertEquals(listOf("get_reminder"), core.calls.map { it.second })
             assertEquals(17L, dialogs.replyTarget(user.id, 777, now)!!.reminderId)
         }
 
@@ -116,15 +123,17 @@ class CreationReplyTest {
             val core =
                 FakeCore(mapOf(user.chatId to user)).apply {
                     specifications = productionTools().map { ToolSpec(it.name, it.description, it.parameters) }
-                    results +=
-                        ToolResult(
-                            buildJsonObject {
-                                put("reminder", reminder)
-                                put("excluded_count", JsonPrimitive(0))
-                                put("pending_children_count", JsonPrimitive(0))
-                            }.toString(),
-                            false,
-                        )
+                    repeat(2) {
+                        results +=
+                            ToolResult(
+                                buildJsonObject {
+                                    put("reminder", reminder)
+                                    put("excluded_count", JsonPrimitive(0))
+                                    put("pending_children_count", JsonPrimitive(0))
+                                }.toString(),
+                                false,
+                            )
+                    }
                     results +=
                         ToolResult(
                             buildJsonObject {
@@ -174,6 +183,6 @@ class CreationReplyTest {
             val answer = handler.handleReply(user.chatId, "перенеси на 11.00", "move-hour", 777)!!
             assertTrue(answer.text.startsWith("Изменил:"), answer.text)
             assertTrue(answer.text.contains("11:00"), answer.text)
-            assertEquals(listOf("get_reminder", "update_reminder"), core.calls.map { it.second })
+            assertEquals(listOf("get_reminder", "get_reminder", "update_reminder"), core.calls.map { it.second })
         }
 }

@@ -123,6 +123,11 @@ class ReminderActions(
         val target = core.callTool(user.id, "get_reminder", buildJsonObject { put("reminder_id", id) })
         if (target.isError) return ReminderExecution(target)
         val card = Json.parseToJsonElement(target.text).jsonObject
+        if (name == "update_reminder") {
+            completedSnooze(args, card)?.let {
+                return ReminderExecution(operations.perform(eventKey, user.id, "snooze_reminder", it))
+            }
+        }
         val reset =
             name == "update_reminder" &&
                 args.value("scope") != "occurrence" &&
@@ -134,16 +139,38 @@ class ReminderActions(
             if (code != "confirmation_required") return ReminderExecution(attempted)
         }
         if (name == "delete_reminder" || reset) {
-            val exact = args.toMutableMap()
-            if (args.value("scope") == "occurrence" && "occurrence_local" !in args) {
-                val occurrence = card["next_occurrence_local"] as? JsonPrimitive ?: return error()
-                if (!occurrence.isString) return error()
-                exact["occurrence_local"] = occurrence
-            }
-            return ReminderExecution(null, propose(user, name, JsonObject(exact), card, eventKey))
+            val exact = withExplicitOccurrence(args, card) ?: return error()
+            return ReminderExecution(null, propose(user, name, exact, card, eventKey))
         }
 
         return null
+    }
+
+    private fun withExplicitOccurrence(
+        args: JsonObject,
+        card: JsonObject,
+    ): JsonObject? =
+        if (args.value("scope") == "occurrence" && "occurrence_local" !in args) {
+            (card["next_occurrence_local"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.let { JsonObject(args + ("occurrence_local" to it)) }
+        } else {
+            args
+        }
+
+    private fun completedSnooze(
+        args: JsonObject,
+        card: JsonObject,
+    ): JsonObject? {
+        val reminder = card["reminder"] as? JsonObject
+        val pureMove = args.keys == setOf("reminder_id", "when")
+        if (!pureMove || reminder?.value("kind") != "one_time" || reminder.value("status") != "done") return null
+        val whenArgs = args["when"] as? JsonObject ?: return null
+        val schedule = reminder["schedule"] as? JsonObject
+        val onlyTime = whenArgs.keys.any { it == "time" || it == "part_of_day" } && "date" !in whenArgs && "after" !in whenArgs
+        val date = schedule?.value("at_local")?.substringBefore('T').orEmpty()
+        val dated = if (onlyTime) JsonObject(whenArgs + ("date" to JsonPrimitive(date))) else whenArgs
+        return JsonObject(args + ("when" to dated))
     }
 
     private suspend fun duplicate(
@@ -333,6 +360,30 @@ class ReminderActions(
             }
         if (replies.isEmpty()) return null
         return BotReply(replies.joinToString("\n") { it.text }, replies.flatMap { it.buttons })
+    }
+
+    /** Сохраняет связь только для карточки, выбранной итоговым ответом. */
+    suspend fun recordReplyView(
+        user: CoreUser,
+        eventKey: String,
+        text: String,
+        result: ToolResult,
+    ) {
+        val data = Json.parseToJsonElement(result.text).jsonObject
+        recordReplyView(user, eventKey, text, data)
+    }
+
+    suspend fun recordReplyView(
+        user: CoreUser,
+        eventKey: String,
+        text: String,
+        data: JsonObject,
+    ) {
+        val body = JsonObject(data + ("reply_text" to JsonPrimitive(text)))
+        store.beginOperation(
+            Outgoing(UUID.randomUUID(), "$eventKey:view", "REPLY_VIEW", "get_reminder", JsonObject(emptyMap()), user.id),
+            RestReply(SUCCESS, body),
+        )
     }
 
     private fun stale() = BotReply(texts.get("confirmation.stale"))

@@ -9,6 +9,7 @@ import java.time.Instant
 data class ListReference(
     val reminderId: Long,
     val occurrenceLocal: String? = null,
+    val confirmationRequired: Boolean = false,
 )
 
 /** Ссылка на напоминание целиком в успешно отправленном ответе агента. */
@@ -35,6 +36,19 @@ data class DialogSession(
 
 /** Память одной сессии. Вызывается под общей блокировкой chatId, события пишутся идемпотентно. */
 interface DialogStore {
+    suspend fun rememberReplyList(
+        userId: Long,
+        messageId: Long,
+        items: List<ListReference>,
+        now: Instant,
+    )
+
+    suspend fun replyList(
+        userId: Long,
+        messageId: Long,
+        now: Instant,
+    ): List<ListReference>?
+
     /** Записывается после получения message_id от Telegram, без разбора текста ответа. */
     suspend fun rememberReply(
         userId: Long,
