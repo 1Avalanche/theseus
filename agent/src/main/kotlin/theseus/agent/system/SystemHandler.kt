@@ -71,7 +71,7 @@ class SystemHandler(
                         process(snapshot)
                     }
                 rememberRecovered(snapshot.dialogue, current, input.id, reply)
-                store.finishEvent(input.id, reply)
+                store.finishWithParts(input.id, reply)
                 reply
             }
         }

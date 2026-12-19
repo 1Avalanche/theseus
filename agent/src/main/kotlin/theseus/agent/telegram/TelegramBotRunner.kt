@@ -28,6 +28,8 @@ import theseus.agent.system.ChatLocks
 import theseus.agent.system.Incoming
 import theseus.agent.system.OutgoingOperations
 import theseus.agent.system.SystemHandler
+import theseus.agent.system.finishWithParts
+import theseus.agent.system.replyParts
 
 /**
  * Long polling Telegram. Только личные чаты; сообщения одного chatId обрабатываются строго
@@ -101,7 +103,7 @@ class TelegramBotRunner(
                 val response =
                     handler
                         .handleReply(input.chatId, requireNotNull(input.text), input.id, input.replyMessageId) ?: system.resume(event)
-                store.finishEvent(input.id, response)
+                store.finishWithParts(input.id, response)
                 send(input.chatId, response, input.id)
                 store.delivered(input.id)
             }
@@ -120,15 +122,16 @@ class TelegramBotRunner(
                 if (e.response.errorCode != BAD_REQUEST) throw e
             }
         }
-        if (reply.text.isNotBlank()) {
+        for ((part, operationKey) in store.replyParts(eventId, reply)) {
+            if (part.text.isBlank()) continue
             val keyboard =
-                reply.buttons.takeIf { it.isNotEmpty() }?.let { rows ->
+                part.buttons.takeIf { it.isNotEmpty() }?.let { rows ->
                     InlineKeyboardMarkup(rows.map { row -> row.map { CallbackDataInlineKeyboardButton(it.text, it.data) } })
                 }
             // Длинные административные списки делятся без parse_mode и без интерпретации текста как Markdown.
-            telegramChunks(reply.text).forEachIndexed { index, chunk ->
+            telegramChunks(part.text).forEachIndexed { index, chunk ->
                 val sent = bot.sendTextMessage(ChatId(RawChatId(chatId)), chunk, replyMarkup = if (index == 0) keyboard else null)
-                replyLinks?.sent(eventId, chatId, sent.messageId.long, reply)
+                replyLinks?.sent(eventId, chatId, sent.messageId.long, part, operationKey)
             }
         }
         reply.adminNotice?.let { bot.sendTextMessage(ChatId(RawChatId(adminChatId)), it) }

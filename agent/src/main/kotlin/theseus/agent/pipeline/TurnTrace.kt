@@ -1,8 +1,12 @@
 package theseus.agent.pipeline
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import org.slf4j.LoggerFactory
 import theseus.agent.llm.LlmException
 import theseus.agent.llm.ToolCall
+import theseus.agent.system.value
 import java.util.UUID
 
 /** Трасса хода: только технические этапы и разрешённые имена, без текстов и аргументов модели. */
@@ -43,6 +47,35 @@ internal class TurnTrace(
         emit("Диалог: trace_id=$id, stage=$stage, tool=$tool, reason=$reason")
     }
 
+    fun rejected(
+        call: ToolCall,
+        reason: String,
+    ) {
+        executing(call)
+        emit("Диалог: trace_id=$id, stage=tool_rejected, tool=$tool, reason=$reason")
+    }
+
+    fun outcome(
+        execution: ReminderExecution,
+        index: Int = 1,
+    ) {
+        val result = execution.result
+        val error =
+            result?.takeIf { it.isError }?.let {
+                val data = runCatching { Json.parseToJsonElement(it.text).jsonObject }.getOrNull()
+                (data?.get("error") as? JsonObject)?.value("code")
+            }
+        val code = error?.takeIf { it in ERRORS }
+        val state =
+            when {
+                execution.reply?.buttons?.isNotEmpty() == true -> "confirmation"
+                result?.isError == true -> code ?: "error"
+                result != null -> "ok"
+                else -> "reply"
+            }
+        emit("Диалог: trace_id=$id, stage=tool_result, tool=$tool, call=$index, result=$state")
+    }
+
     fun failed(error: Exception) {
         // Throwable/message не передаются логгеру: они могут содержать ответ провайдера или пользовательский ввод.
         val origin = error.stackTrace.firstOrNull()?.let { "${it.className}.${it.methodName}:${it.lineNumber}" } ?: "unknown"
@@ -51,6 +84,8 @@ internal class TurnTrace(
     }
 
     companion object {
+        private val ERRORS =
+            setOf("invalid_arguments", "invalid_when", "invalid_date", "invalid_time", "time_in_past", "not_found", "confirmation_stale")
         private val TOOLS =
             setOf(
                 "assistant_reply",

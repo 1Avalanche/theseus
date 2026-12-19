@@ -24,6 +24,7 @@ class ReminderReplyLinks(
         chatId: Long,
         messageId: Long,
         reply: BotReply,
+        operationKey: String? = null,
     ) {
         if (reply.buttons.isNotEmpty() || reply.text.isBlank()) return
         val event = store.findEvent(eventId) ?: return
@@ -38,7 +39,7 @@ class ReminderReplyLinks(
             return
         }
         val source = source(event, user.id) ?: return
-        val operations = store.eventOperations(source)
+        val operations = store.eventOperations(source).filter { operationKey == null || it.first.eventKey == operationKey }
         val target = resolvedTarget(user.id, operations, reply.text)
         if (target != null) {
             dialogs.rememberReply(user.id, messageId, target, now)
