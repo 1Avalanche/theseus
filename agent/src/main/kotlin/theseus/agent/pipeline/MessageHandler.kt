@@ -173,6 +173,9 @@ class MessageHandler(
         val messages = mutableListOf(ChatMessage(Role.SYSTEM, prompt.system(user, now)))
         if (session != null) dialogs?.append(session.id, user.id, eventId, Role.USER, text, now)
         val expenseLink = replyMessageId?.let { expenses?.link(user, it) }
+        val previous = session?.entries?.lastOrNull()?.takeIf { it.role == Role.ASSISTANT && replyMessageId == null }
+        expenses?.continueChoice(user, eventId, text, expenseLink, previous?.eventId)?.let { return it }
+        expenses?.continueSplit(user, eventId, text, expenseLink, previous?.eventId)?.let { return it }
         val reference = if (expenseLink == null) replyMessageId?.let { replyTargets.context(user, it) } else null
         reference?.unavailable?.let { return BotReply(it) }
         directRequest(user, text, eventId, replyMessageId, reference, zone, now, budget)?.let { return it }
@@ -298,7 +301,8 @@ class MessageHandler(
                 (toolContext.expenseRouted || expenses.separateTools(question, toolContext.expenseLink))
         val definitions =
             if (expenseTools) {
-                listOf(expenses.definition, dialogue.definition)
+                addCategoryContext(expenses, user, messages, toolContext)
+                listOf(expenses.intentTool.definition(question), dialogue.definition)
             } else {
                 tools().filterNot { reference?.hides(it.name) == true } +
                     listOfNotNull(expenses?.route?.takeIf { reference == null && expenses.allowRouter(question) })
@@ -313,6 +317,12 @@ class MessageHandler(
                 expenses?.allowRouter(question) == true &&
                 calls.singleOrNull()?.name == theseus.agent.expense.EXPENSE_ROUTE -> {
                 toolContext.expenseRouted = true
+                null
+            }
+            reference == null && expenses?.intentTool?.rejectsCreate(calls, question) == true && !toolContext.expenseCreateRetried -> {
+                toolContext.expenseCreateRetried = true
+                toolContext.expenseRouted = true
+                addExpenseContext(messages, texts.get("context.expense_create_retry"))
                 null
             }
             reference == null && expenses?.accepts(calls, toolContext.expenseLink) == true ->
@@ -721,6 +731,29 @@ class MessageHandler(
         val rawResults = mutableMapOf<String, String>()
         var view: Pair<String, ToolResult>? = reference?.card
         var expenseRouted = false
+        var expenseCreateRetried = false
+        var expenseCategoriesLoaded = false
+    }
+
+    private fun addExpenseContext(
+        messages: MutableList<ChatMessage>,
+        context: String,
+    ) {
+        val index = messages.indexOfLast { it.role == Role.USER }
+        val current = messages[index]
+        messages[index] = current.copy(content = current.content.orEmpty() + "\n\n" + context)
+    }
+
+    private suspend fun addCategoryContext(
+        flow: theseus.agent.expense.ExpenseFlow,
+        user: CoreUser,
+        messages: MutableList<ChatMessage>,
+        context: ToolContext,
+    ) {
+        if (context.expenseCategoriesLoaded) return
+        context.expenseCategoriesLoaded = true
+        val categories = flow.categoryContext(user, context.expenseLink) ?: return
+        addExpenseContext(messages, texts.get("context.expense_categories", mapOf("categories" to categories)))
     }
 
     companion object {

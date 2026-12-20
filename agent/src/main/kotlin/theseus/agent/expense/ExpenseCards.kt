@@ -12,6 +12,7 @@ import theseus.agent.system.Outgoing
 import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
+import theseus.agent.system.replyParts
 import java.time.Instant
 import java.util.UUID
 
@@ -145,6 +146,17 @@ internal class ExpenseCards(
             ?.let { Json.decodeFromJsonElement(ExpenseLink.serializer(), it) }
 
     fun cancel(accept: Button): Button = Button(render.text("button.cancel"), accept.data.replaceFirst("ex:y:", "ex:n:"))
+}
+
+internal suspend fun AgentStore.expenseDraft(
+    user: CoreUser,
+    eventId: String,
+): ExpenseLink? {
+    val event = findEvent(eventId)?.takeIf { it.snapshot.user?.id == user.id && it.delivered } ?: return null
+    val reply = event.reply ?: return null
+    val key = replyParts(eventId, reply).singleOrNull()?.operationKey ?: return null
+    if (!key.startsWith(LINK_PREFIX)) return null
+    return Json.decodeFromString<ExpenseLink>(key.removePrefix(LINK_PREFIX)).takeIf { it.draft != null }
 }
 
 internal fun wholeEntries(

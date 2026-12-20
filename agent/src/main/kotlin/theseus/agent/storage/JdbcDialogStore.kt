@@ -183,6 +183,7 @@ class JdbcDialogStore(
                                     rows.getLong(1),
                                     knownRole,
                                     cipher.decrypt("dialog:$userId:${rows.getString(4)}:$role", rows.getString(3)),
+                                    rows.getString(4),
                                 ),
                             )
                         }
