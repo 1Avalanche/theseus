@@ -222,7 +222,8 @@ class ConversationMemoryTest {
                 )
             } +
                 DialogReplies(texts).definition +
-                ConversationMemory(FakeDialogs(), texts).referenceTool
+                ConversationMemory(FakeDialogs(), texts).referenceTool +
+                theseus.agent.expense.expenseRouteDefinition()
         val user = CoreUser(1, 1, "active", "Анна", "female", "Europe/Moscow")
         val messages =
             listOf(
@@ -231,5 +232,7 @@ class ConversationMemoryTest {
                 ChatMessage(Role.USER, "Напомни через 5 минут выключить духовку"),
             )
         assertTrue(ContextBudget.fits(LlmRequest(messages, tools)), "Ресурсы исчерпали бюджет до пользовательского запроса")
+        val expenseTools = listOf(theseus.agent.expense.expenseDefinition(), DialogReplies(texts).definition)
+        assertTrue(ContextBudget.fits(LlmRequest(messages, expenseTools)), "Схема общих расходов исчерпала бюджет")
     }
 }

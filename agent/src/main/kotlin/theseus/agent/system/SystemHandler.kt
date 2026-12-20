@@ -24,6 +24,7 @@ class SystemHandler(
     private val deliveryActions: DeliveryActions = DeliveryActions(operations, texts),
     private val dialogs: theseus.agent.dialog.DialogStore? = null,
     private val clock: java.time.Clock = java.time.Clock.systemUTC(),
+    private val expenses: theseus.agent.expense.ExpenseFlow? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val dialogue = DialogReplies(texts)
@@ -46,6 +47,7 @@ class SystemHandler(
                 input.callback != null ||
                 command in AdminCommands.commands ||
                 command in setOf("/start", "/help", "/version", "/timezone") ||
+                (expenses != null && command == "/expenses") ||
                 proposal != null
         if (!system) return null
         val event = store.beginEvent(EventSnapshot(input, user, proposal))
@@ -132,6 +134,7 @@ class SystemHandler(
                     BotReply(texts.get("admin.forbidden"))
                 }
             command == "/timezone" -> onboarding.startChange(user)
+            command == "/expenses" && expenses != null -> expenses.menu(user, input.id)
             isZoneSelection(snapshot, command) -> onboarding.handle(snapshot)
             input.callback != null -> callback(input, user)
             else -> commandReply(input, command)
@@ -150,6 +153,9 @@ class SystemHandler(
         input: Incoming,
         user: CoreUser,
     ): BotReply {
+        if (input.callback?.let { it.startsWith("ex:") || it.startsWith("xm:") } == true && expenses != null) {
+            return expenses.callback(input, user)
+        }
         val reply =
             if (input.callback?.startsWith("snz:") == true) {
                 deliveryActions.callback(input, user)

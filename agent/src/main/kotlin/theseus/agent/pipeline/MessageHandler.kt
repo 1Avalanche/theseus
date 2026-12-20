@@ -49,7 +49,7 @@ import java.util.UUID
  * История и саммари ограничены сессией и бюджетом; критичные действия используют долговечные карточки.
  * Расход каждого ответа модели сохраняется до исполнения инструментов.
  */
-@Suppress("TooManyFunctions") // Граница одного диалогового хода: доступ, контекст, бюджеты и инструменты.
+@Suppress("TooManyFunctions", "LargeClass") // Граница одного диалогового хода: доступ, контекст, бюджеты и инструменты.
 class MessageHandler(
     private val core: CoreClient,
     private val llm: LlmClient,
@@ -64,6 +64,7 @@ class MessageHandler(
     private val systemCore: theseus.agent.system.SystemCore? = null,
     private val onboarding: theseus.agent.system.Onboarding? = null,
     private val modelContextTokens: Int = DEFAULT_MODEL_CONTEXT,
+    private val expenses: theseus.agent.expense.ExpenseFlow? = null,
 ) {
     private val log = LoggerFactory.getLogger(MessageHandler::class.java)
     private val toolsLock = Mutex()
@@ -85,10 +86,11 @@ class MessageHandler(
         text: String,
         eventId: String,
         replyMessageId: Long? = null,
+        sourceTime: Instant? = null,
     ): BotReply? {
         val budget = TurnBudget()
         return try {
-            withTimeout(TurnBudget.TIMEOUT_MS) { handleWithinBudget(chatId, text, eventId, replyMessageId, budget) }
+            withTimeout(TurnBudget.TIMEOUT_MS) { handleWithinBudget(chatId, text, eventId, replyMessageId, budget, sourceTime) }
         } catch (e: TimeoutCancellationException) {
             budget.trace.stopped("deadline")
             if (budget.mutationStarted) throw theseus.agent.system.UncertainMcpException(e)
@@ -103,6 +105,7 @@ class MessageHandler(
         eventId: String,
         replyMessageId: Long?,
         budget: TurnBudget,
+        sourceTime: Instant?,
     ): BotReply? {
         val user = core.findUserByChat(chatId)
         if (user == null || !user.isActive) {
@@ -112,7 +115,7 @@ class MessageHandler(
         return try {
             budget.trace.started(user.id)
             budget.trace.mark("dispatch")
-            dialogue.commandReply(text)?.let(::BotReply) ?: converse(user, text, eventId, replyMessageId, budget)
+            dialogue.commandReply(text)?.let(::BotReply) ?: converse(user, text, eventId, replyMessageId, budget, sourceTime)
         } catch (e: CancellationException) {
             throw e
         } catch (e: theseus.agent.system.UncertainMcpException) {
@@ -132,13 +135,14 @@ class MessageHandler(
         eventId: String,
         replyMessageId: Long?,
         budget: TurnBudget,
+        sourceTime: Instant?,
     ): BotReply {
         val now = clock.instant()
         budget.trace.mark("history_open")
         val session = dialogs?.open(user.id, user.chatId, now)
         val reply =
             try {
-                conversation(user, text, eventId, replyMessageId, session, budget, now)
+                conversation(user, text, eventId, replyMessageId, session, budget, now, sourceTime ?: now)
             } catch (e: BudgetExceeded) {
                 budget.trace.stopped(e.reason.name)
                 log.info("Обработка остановлена: reason={}, user_id={}", e.reason, user.id)
@@ -162,12 +166,14 @@ class MessageHandler(
         session: theseus.agent.dialog.DialogSession?,
         budget: TurnBudget,
         now: Instant,
+        sourceTime: Instant,
     ): BotReply {
         budget.trace.mark("context")
         val zone = ZoneId.of(requireNotNull(user.timezone))
         val messages = mutableListOf(ChatMessage(Role.SYSTEM, prompt.system(user, now)))
         if (session != null) dialogs?.append(session.id, user.id, eventId, Role.USER, text, now)
-        val reference = replyMessageId?.let { replyTargets.context(user, it) }
+        val expenseLink = replyMessageId?.let { expenses?.link(user, it) }
+        val reference = if (expenseLink == null) replyMessageId?.let { replyTargets.context(user, it) } else null
         reference?.unavailable?.let { return BotReply(it) }
         directRequest(user, text, eventId, replyMessageId, reference, zone, now, budget)?.let { return it }
         budget.trace.mark("usage_check")
@@ -182,8 +188,15 @@ class MessageHandler(
                     }
                 }
         }
-        val toolContext = ToolContext(reference, CreationGuard(text, session?.entries.orEmpty(), texts.get("reply.created")))
-        messages += ChatMessage(Role.USER, reference?.let { "${it.context}\n\n$text" } ?: text)
+        val toolContext =
+            ToolContext(
+                reference,
+                CreationGuard(text, session?.entries.orEmpty(), texts.get("reply.created")),
+                expenseLink,
+                sourceTime,
+            )
+        val expenseContext = expenseLink?.let { expenses?.context(it, texts) }
+        messages += ChatMessage(Role.USER, listOfNotNull(reference?.context, expenseContext, text).joinToString("\n\n"))
         repeat(maxToolRounds + 1) {
             round(user, messages, zone, now, "$eventId:usage:$it", budget, session, text, toolContext)?.let { return it }
         }
@@ -265,6 +278,7 @@ class MessageHandler(
     }
 
     /** Один вызов модели. Возвращает ответ пользователю или `null`, если результаты инструментов ушли модели. */
+    @Suppress("CyclomaticComplexMethod") // Развилки хода для напоминаний, общих расходов и системных ответов.
     private suspend fun round(
         user: CoreUser,
         messages: MutableList<ChatMessage>,
@@ -278,12 +292,31 @@ class MessageHandler(
     ): BotReply? {
         budget.trace.mark("context_tools")
         val reference = toolContext.reference
-        val definitions = tools().filterNot { reference?.hides(it.name) == true }
+        val expenseTools =
+            reference == null &&
+                expenses != null &&
+                (toolContext.expenseRouted || expenses.separateTools(question, toolContext.expenseLink))
+        val definitions =
+            if (expenseTools) {
+                listOf(expenses.definition, dialogue.definition)
+            } else {
+                tools().filterNot { reference?.hides(it.name) == true } +
+                    listOfNotNull(expenses?.route?.takeIf { reference == null && expenses.allowRouter(question) })
+            }
         fitHistory(messages, definitions)
         val response = complete(user, LlmRequest(messages.toList(), definitions), usageKey, budget)
         log.debug("LLM ответила моделью {}, usage={}", response.model, response.usage)
         val calls = response.message.toolCalls
         return when {
+            !expenseTools &&
+                reference == null &&
+                expenses?.allowRouter(question) == true &&
+                calls.singleOrNull()?.name == theseus.agent.expense.EXPENSE_ROUTE -> {
+                toolContext.expenseRouted = true
+                null
+            }
+            reference == null && expenses?.accepts(calls, toolContext.expenseLink) == true ->
+                expenses.dispatch(user, usageKey, calls, toolContext.expenseLink, toolContext.sourceTime, question)
             calls.isEmpty() -> finishWithoutTools(user, budget)
             reference != null && calls.any { !reference.allows(it, question) } -> {
                 calls.firstNotNullOf { call -> reference.rejection(call, question)?.let { call to it } }.let { (call, reason) ->
@@ -668,17 +701,26 @@ class MessageHandler(
         toolsLock.withLock {
             tools
                 ?: (
-                    core.listTools().map { ToolDefinition(it.name, it.description, it.inputSchema) } + dialogue.definition +
-                        listOfNotNull(memory?.referenceTool)
+                    core.listTools().filterNot { it.name == "expense_overview" }.map {
+                        ToolDefinition(
+                            it.name,
+                            it.description,
+                            it.inputSchema,
+                        )
+                    } +
+                        dialogue.definition + listOfNotNull(memory?.referenceTool)
                 ).also { tools = it }
         }
 
     private class ToolContext(
         var reference: ReplyReference?,
         val creationGuard: CreationGuard,
+        val expenseLink: theseus.agent.expense.ExpenseLink?,
+        val sourceTime: Instant,
     ) {
         val rawResults = mutableMapOf<String, String>()
         var view: Pair<String, ToolResult>? = reference?.card
+        var expenseRouted = false
     }
 
     companion object {

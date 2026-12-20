@@ -44,6 +44,7 @@ testing {
                 implementation(libs.testcontainers.junit)
                 implementation(libs.exposed.core)
                 implementation(libs.exposed.jdbc)
+                implementation(libs.flyway.core)
                 implementation(libs.ktor.server.test.host)
                 implementation(libs.kotlinx.serialization.json)
                 runtimeOnly(libs.logback)

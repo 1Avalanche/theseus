@@ -11,12 +11,13 @@ class UserService(
     suspend fun findByChatId(chatId: Long): User? = users.findByChatId(chatId)
 
     /** Пользователь из контекста запроса агента: должен существовать и быть `ACTIVE`. */
-    suspend fun requireActive(userId: Long): User {
-        val user = users.findById(userId)
-        if (user != null && !user.isSupported) throw DomainException(ErrorCode.UNSUPPORTED_STATE)
-        if (user == null || user.status != UserStatus.ACTIVE || user.timezone == null) {
-            throw DomainException(ErrorCode.USER_INACTIVE)
-        }
-        return user
+    suspend fun requireActive(userId: Long): User = users.findById(userId).requireActiveProfile()
+}
+
+internal fun User?.requireActiveProfile(): User {
+    if (this != null && !isSupported) throw DomainException(ErrorCode.UNSUPPORTED_STATE)
+    if (this == null || status != UserStatus.ACTIVE || timezone == null) {
+        throw DomainException(ErrorCode.USER_INACTIVE)
     }
+    return this
 }

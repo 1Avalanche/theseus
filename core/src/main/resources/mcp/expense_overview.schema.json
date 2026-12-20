@@ -1,0 +1,6 @@
+{
+  "type": "object",
+  "properties": {
+    "account": {"type": "integer", "minimum": 1, "description": "ID счёта общих расходов"}
+  }
+}

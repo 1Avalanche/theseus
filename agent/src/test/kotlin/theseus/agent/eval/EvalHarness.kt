@@ -208,6 +208,11 @@ internal class EvalHarness(
     ): MessageHandler {
         val renderer = ReplyRenderer(texts)
         val actions = ReminderActions(core, store, McpOperations(store, core), renderer, texts, clock)
+        val expenseCore =
+            SystemCore { _, _, _, operation ->
+                check(operation == null) { "В eval подтверждение расходов не выполняется" }
+                RestReply(200, objectJson("""{"accounts":[]}"""))
+            }
         return MessageHandler(
             core,
             llm,
@@ -219,6 +224,12 @@ internal class EvalHarness(
             dialogs = dialogs,
             systemCore = system,
             usage = usage,
+            expenses =
+                theseus.agent.expense.ExpenseFlow(
+                    expenseCore,
+                    store,
+                    clock,
+                ),
         )
     }
 }

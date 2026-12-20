@@ -40,7 +40,6 @@ suspend fun AgentStore.replyParts(
     reply: BotReply,
 ): List<ReplyPart> {
     if (reply.parts.isNotEmpty()) return reply.parts
-    if (reply.buttons.isEmpty()) return listOf(ReplyPart(reply))
     val saved =
         eventOperations(eventId)
             .singleOrNull { it.first.eventKey == "$eventId:reply-parts" }

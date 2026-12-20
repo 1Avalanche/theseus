@@ -1,0 +1,570 @@
+package theseus.core.adapters.db
+
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.flywaydb.core.Flyway
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+import org.junit.jupiter.api.assertThrows
+import org.testcontainers.junit.jupiter.Testcontainers
+import org.testcontainers.postgresql.PostgreSQLContainer
+import theseus.core.adapters.expense.ExpenseApi
+import theseus.core.application.ExpenseArchivePosition
+import theseus.core.application.ExpenseRevision
+import theseus.core.application.NewExpenseAccount
+import theseus.core.application.NewExpensePurchase
+import theseus.core.application.NewExpenseRepayment
+import theseus.core.application.NotifyResult
+import theseus.core.application.OperationReply
+import theseus.core.application.OperationRequest
+import theseus.core.application.expense.ExpenseReviewRef
+import theseus.core.application.expense.ExpenseService
+import theseus.core.application.expense.expenseReviewDue
+import theseus.core.config.DatabaseConfig
+import theseus.core.domain.DomainException
+import theseus.core.domain.ErrorCode
+import theseus.core.domain.expense.AmountBasis
+import theseus.core.domain.expense.ExpenseAccount
+import theseus.core.domain.expense.ExpenseLedger
+import theseus.core.domain.expense.ExpenseShare
+import theseus.core.domain.expense.PurchaseAmount
+import theseus.core.domain.user.Gender
+import theseus.core.domain.user.User
+import theseus.core.domain.user.UserStatus
+import java.sql.SQLException
+import java.time.Clock
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.util.UUID
+
+@Testcontainers(disabledWithoutDocker = true)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class ExpenseRepositoryIntegrationTest {
+    private val postgres = PostgreSQLContainer("postgres:17-alpine")
+    private lateinit var db: CoreDatabase
+    private lateinit var users: ExposedUserRepository
+    private lateinit var expenses: ExposedExpenseRepository
+    private lateinit var legacyOwner: User
+    private val now = Instant.parse("2026-12-19T10:00:00Z")
+    private val date = LocalDate.of(2026, 12, 19)
+    private val zone = ZoneId.of("Asia/Yekaterinburg")
+
+    @BeforeAll
+    fun start() {
+        postgres.start()
+        db = CoreDatabase.connect(DatabaseConfig(postgres.jdbcUrl, postgres.username, postgres.password, poolSize = 5))
+        users = ExposedUserRepository(db)
+        expenses = ExposedExpenseRepository(db, Clock.fixed(now, ZoneOffset.UTC))
+        Flyway
+            .configure()
+            .dataSource(db.dataSource())
+            .schemas("core")
+            .defaultSchema("core")
+            .locations("classpath:db/migration/core")
+            .target("4")
+            .load()
+            .migrate()
+        legacyOwner = runBlocking { owner(8000) }
+        execute(
+            """insert into reminders(user_id,text,timezone,start_local,status,next_fire_at,created_at,updated_at)
+               values (?,'Пилот','Asia/Yekaterinburg','2026-12-21 09:00','ACTIVE','2026-12-21 04:00Z',?,?)""",
+            legacyOwner.id,
+            now.atOffset(java.time.ZoneOffset.UTC),
+            now.atOffset(java.time.ZoneOffset.UTC),
+        )
+        db.migrate()
+    }
+
+    @AfterAll
+    fun stop() {
+        db.close()
+        postgres.stop()
+    }
+
+    @Test
+    fun `migrates existing pilot data and stores a complete account snapshot`() =
+        runBlocking {
+            assertEquals(legacyOwner, users.findById(legacyOwner.id))
+            assertEquals("Пилот", ExposedReminderRepository(db).list(legacyOwner.id).single().text)
+            val created = create(legacyOwner.id)
+            val (masha, anya, sasha) = created.participants
+            assertEquals(zone, created.account.zone)
+            assertEquals(masha.id, created.account.ownerParticipantId)
+
+            val category = expenses.addCategory(legacyOwner.id, created.account.revision(), "Транспорт")
+            val purchases =
+                expenses.addPurchases(
+                    legacyOwner.id,
+                    ExpenseRevision(created.account.id, 1),
+                    listOf(
+                        purchase(created, 100).copy(categoryId = category.id),
+                        purchase(created, 1).copy(date = date.minusDays(1)),
+                    ),
+                )
+            val repayment =
+                expenses.addRepayment(
+                    legacyOwner.id,
+                    ExpenseRevision(created.account.id, 2),
+                    NewExpenseRepayment(date, anya.id, masha.id, 5),
+                )
+            val found = ledger(legacyOwner.id, created.account.id)
+            assertEquals(purchases, found.purchases)
+            assertEquals(
+                listOf(ExpenseShare(masha.id, 1), ExpenseShare(anya.id, 0), ExpenseShare(sasha.id, 0)),
+                found.purchases.last().shares,
+            )
+            assertEquals(listOf(repayment), found.repayments)
+            assertEquals(listOf(category), found.categories)
+            assertEquals(101L, found.summarize().purchases.kopecks)
+            assertEquals(3L, found.account.version)
+        }
+
+    @Test
+    fun `owner lock enforces three open accounts and the archive remains pageable`() =
+        runBlocking {
+            val userId = owner(8001).id
+            val attempts =
+                List(4) { async { runCatching { create(userId) } } }.awaitAll()
+            val active = attempts.mapNotNull { it.getOrNull()?.account }
+            assertEquals(3, active.size)
+            assertEquals(ErrorCode.INVALID_ARGUMENTS, (attempts.single { it.isFailure }.exceptionOrNull() as DomainException).error)
+
+            val archived = mutableListOf(expenses.archive(userId, active.first().revision(), now))
+            assertEquals(2, expenses.listActive(userId).size)
+            val reopened = expenses.reopen(userId, archived.single().revision())
+            archived[0] = expenses.archive(userId, reopened.revision(), now)
+            repeat(4) {
+                val next = create(userId).account
+                assertError(ErrorCode.INVALID_ARGUMENTS) { expenses.reopen(userId, archived.first().revision()) }
+                archived += expenses.archive(userId, next.revision(), now)
+            }
+            val first = expenses.listArchive(userId, null, 2)
+            val second = expenses.listArchive(userId, first.last().archivePosition(), 2)
+            val last = expenses.listArchive(userId, second.last().archivePosition(), 2)
+            assertEquals(archived.sortedByDescending { it.id }, first + second + last)
+            assertTrue(expenses.listArchive(userId, last.single().archivePosition(), 2).isEmpty())
+            assertEquals(archived.first(), ledger(userId, archived.first().id).account)
+        }
+
+    @Test
+    fun `a returning participant keeps the same id and a place at thirty`() =
+        runBlocking {
+            val userId = owner(8002).id
+            val draft = NewExpenseAccount("Поездка", List(29) { "Участник $it" })
+            assertError(ErrorCode.INVALID_ARGUMENTS) {
+                expenses.create(
+                    userId,
+                    draft.copy(
+                        participants =
+                            draft.participants + listOf("А", "Б"),
+                    ),
+                    now,
+                )
+            }
+            val created = expenses.create(userId, draft, now)
+            val revision = created.account.revision()
+            val thirtieth = expenses.addParticipant(userId, revision, "Ещё участник")
+            assertError(ErrorCode.CONFIRMATION_STALE) { expenses.addParticipant(userId, revision, "Устаревший состав") }
+            val left = expenses.setParticipantActive(userId, revision.copy(version = 1), thirtieth.id, false)
+            assertFalse(left.active)
+            assertError(ErrorCode.INVALID_ARGUMENTS) { expenses.addParticipant(userId, revision.copy(version = 2), "Тридцать первый") }
+            assertEquals(thirtieth, expenses.setParticipantActive(userId, revision.copy(version = 2), thirtieth.id, true))
+            val found = ledger(userId, created.account.id)
+            assertEquals(30, found.participants.size)
+            assertEquals(thirtieth, found.participants.last())
+            assertEquals(now, found.account.membersChangedAt)
+        }
+
+    @Test
+    fun `invalid second purchase or overflow rolls back an entire batch and its version`() =
+        runBlocking {
+            val userId = owner(8003).id
+            val created = create(userId)
+            val other = create(userId)
+            val valid = purchase(created, 10)
+            val foreign = valid.copy(participantIds = listOf(other.participants.first().id))
+            assertError(ErrorCode.INVALID_ARGUMENTS) {
+                expenses.addPurchases(userId, created.account.revision(), listOf(valid, foreign))
+            }
+            assertEquals(created, ledger(userId, created.account.id))
+            assertError(ErrorCode.INVALID_ARGUMENTS) {
+                expenses.addPurchases(userId, created.account.revision(), listOf(valid, purchase(created, Long.MAX_VALUE)))
+            }
+            assertEquals(created, ledger(userId, created.account.id))
+            assertEquals(2, expenses.addPurchases(userId, created.account.revision(), listOf(valid, valid)).size)
+            val stored = ledger(userId, created.account.id)
+            assertEquals(2, stored.purchases.size)
+            assertEquals(1L, stored.account.version)
+        }
+
+    @Test
+    fun `expense writes roll back with the surrounding operation`() =
+        runBlocking {
+            val userId = owner(8009).id
+            val created = create(userId)
+            val operations = DatabaseOperations(db)
+            val request = OperationRequest(UUID.randomUUID(), "agent", "expense_test", "test", userId)
+            assertError(ErrorCode.INVALID_STATE) {
+                operations.execute(request, now, authorize = {}) {
+                    expenses.addPurchases(userId, created.account.revision(), listOf(purchase(created, 100)))
+                    throw DomainException(ErrorCode.INVALID_STATE)
+                }
+            }
+            assertEquals(created, ledger(userId, created.account.id))
+            val receipt =
+                operations.execute(request, now, authorize = {}) {
+                    expenses.addPurchases(userId, created.account.revision(), listOf(purchase(created, 100)))
+                    OperationReply(201, "{}")
+                }
+            val replay = operations.execute(request, now, authorize = {}) { error("Запись уже выполнена") }
+            assertEquals(receipt, replay)
+            assertEquals(1, ledger(userId, created.account.id).purchases.size)
+        }
+
+    @Test
+    fun `archiving and saving the same revision cannot both succeed`() =
+        runBlocking {
+            val userId = owner(8004).id
+            val created = create(userId)
+            val revision = created.account.revision()
+            val save = async { runCatching { expenses.addPurchases(userId, revision, listOf(purchase(created, 100))) } }
+            val archive = async { runCatching { expenses.archive(userId, revision, now) } }
+            val saved = save.await()
+            val archived = archive.await()
+            assertTrue(saved.isSuccess xor archived.isSuccess)
+            val failed = saved.exceptionOrNull() ?: archived.exceptionOrNull()
+            assertEquals(ErrorCode.CONFIRMATION_STALE, (failed as DomainException).error)
+            val found = ledger(userId, created.account.id)
+            assertEquals(1L, found.account.version)
+            assertEquals(saved.isSuccess, found.account.isActive)
+            assertEquals(if (saved.isSuccess) 1 else 0, found.purchases.size)
+            val state = if (found.account.isActive) expenses.archive(userId, found.account.revision(), now) else found.account
+            assertError(ErrorCode.INVALID_STATE) { expenses.addPurchases(userId, state.revision(), listOf(purchase(created, 100))) }
+        }
+
+    @Test
+    fun `repository and composite foreign keys isolate accounts and owners`() =
+        runBlocking {
+            val userId = owner(8005).id
+            val outsiderId = owner(8006).id
+            val created = create(userId)
+            val other = create(outsiderId)
+            assertNull(expenses.find(outsiderId, created.account.id))
+            assertError(ErrorCode.NOT_FOUND) { expenses.archive(outsiderId, created.account.revision(), now) }
+
+            assertForeignKey {
+                execute(
+                    """insert into expense_purchases(user_id,account_id,occurred_on,description,payer_id,amount_basis,amount_kopecks)
+                       values (?,?,?,'Покупка',?,'TOTAL',1)""",
+                    userId,
+                    created.account.id,
+                    date,
+                    other.participants.first().id,
+                )
+            }
+            val saved = expenses.addPurchases(userId, created.account.revision(), listOf(purchase(created, 1))).single()
+            assertForeignKey {
+                execute(
+                    "insert into expense_shares(user_id,account_id,purchase_id,participant_id,kopecks) values (?,?,?,?,0)",
+                    userId,
+                    created.account.id,
+                    saved.id,
+                    other.participants.first().id,
+                )
+            }
+            assertEquals(
+                created.participants.size,
+                ledger(userId, created.account.id)
+                    .purchases
+                    .single()
+                    .shares.size,
+            )
+        }
+
+    @Test
+    fun `existing user erasure cascades to expense history while foreign accounts survive`() =
+        runBlocking {
+            val toErase = owner(8007)
+            val survivor = owner(8008)
+            val created = create(toErase.id)
+            val keep = create(survivor.id)
+            val category = expenses.addCategory(toErase.id, created.account.revision(), "Еда")
+            expenses.addPurchases(
+                toErase.id,
+                ExpenseRevision(created.account.id, 1),
+                listOf(purchase(created, 100).copy(categoryId = category.id)),
+            )
+            expenses.addRepayment(
+                toErase.id,
+                ExpenseRevision(created.account.id, 2),
+                NewExpenseRepayment(date, created.participants[0].id, created.participants[1].id, 1),
+            )
+            expenses.archive(toErase.id, ExpenseRevision(created.account.id, 3), now)
+            users.saveUser(toErase.copy(status = UserStatus.REVOKED), now)
+            assertError(ErrorCode.USER_INACTIVE) { expenses.find(toErase.id, created.account.id) }
+
+            users.eraseUser(toErase.id)
+
+            listOf("accounts", "participants", "categories", "purchases", "shares", "repayments", "monthly_reviews").forEach { table ->
+                val count =
+                    db.dataSource().connection.use { connection ->
+                        connection.prepareStatement("select count(*) from expense_$table where user_id=?").use { statement ->
+                            statement.setLong(1, toErase.id)
+                            statement.executeQuery().use { rows ->
+                                rows.next()
+                                rows.getInt(1)
+                            }
+                        }
+                    }
+                assertEquals(0, count, table)
+            }
+            assertEquals(keep, ledger(survivor.id, keep.account.id))
+        }
+
+    @Test
+    fun `an overdue monthly question is retried once while active and a repeated answer is harmless`() =
+        runBlocking {
+            val owner = owner(8010)
+            val account = create(owner.id).account
+            val beforeDue = create(owner.id).account
+            val repo = ExpenseReviewStore(db)
+            val ref = ExpenseReviewRef(owner.id, account.id)
+            val closed = ExpenseReviewRef(owner.id, beforeDue.id)
+            val due = expenseReviewDue(account)
+            expenses.archive(owner.id, beforeDue.revision(), now)
+            assertFalse(ref in repo.due(due.minusSeconds(1)))
+            assertFalse(closed in repo.due(due))
+            users.saveUser(owner.copy(status = UserStatus.REVOKED), now)
+            assertFalse(ref in repo.due(due))
+            users.saveUser(owner, now)
+
+            var attempts = 0
+            val recovered = ExpenseReviewStore(db)
+            val late = due.plusSeconds(600)
+            assertTrue(ref in recovered.due(late))
+            recovered.deliver(ref, late) { _, _ ->
+                attempts++
+                NotifyResult.Failed("temporary", permanent = false)
+            }
+            assertTrue(ref in recovered.due(late))
+            recovered.deliver(ref, late) { chat, current ->
+                attempts++
+                assertEquals(owner.chatId, chat)
+                assertEquals(account, current)
+                NotifyResult.Sent(77)
+            }
+            recovered.deliver(ref, late) { _, _ -> error("Повтор уже доставленной карточки") }
+            assertEquals(2, attempts)
+            assertTrue(recovered.pending(ref))
+            assertTrue(ledger(owner.id, account.id).account.isActive)
+            assertTrue(recovered.keep(ref, late))
+            assertFalse(recovered.keep(ref, late))
+            assertEquals(1L, ledger(owner.id, account.id).account.version)
+            assertFalse(recovered.pending(ref))
+        }
+
+    @Test
+    fun `REST checks owner and version and returns the original receipt on retry`() =
+        testApplication {
+            val owner = owner(8011)
+            val foreign = owner(8012)
+            val clock = Clock.fixed(now, ZoneOffset.UTC)
+            val api = ExpenseApi(ExpenseService(expenses, clock), DatabaseOperations(db), clock, ExpenseReviewStore(db))
+            application { routing { api.install(this) } }
+
+            suspend fun call(
+                id: Long,
+                body: String,
+                key: UUID? = null,
+            ): Pair<Int, JsonObject> {
+                val response =
+                    client.post("/internal/v1/expenses/$id") {
+                        contentType(ContentType.Application.Json)
+                        key?.let { header("Idempotency-Key", it.toString()) }
+                        setBody(body)
+                    }
+                return response.status.value to Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }
+            val created =
+                call(
+                    owner.id,
+                    """{"action":"create","name":"Дача","names":["Маша","Аня","Саша"],"owner_position":0,"confirmed_at":"$now"}""",
+                    UUID.randomUUID(),
+                )
+            assertEquals(200, created.first)
+            val id =
+                created.second
+                    .getValue("account")
+                    .jsonObject
+                    .getValue("id")
+                    .jsonPrimitive.content
+                    .toLong()
+            val members = ledger(owner.id, id).participants
+            val purchase = """{"date":"$date","description":"Пляж","payer":${members[2].id},"kopecks":50000,"per_participant":true,
+            "people":[${members[0].id},${members[1].id}]}"""
+            val body = """{"action":"purchase","account":$id,"version":0,"purchases":[$purchase],"confirmed_at":"$now"}"""
+            val key = UUID.randomUUID()
+            assertEquals(404, call(foreign.id, body, key).first)
+            val preview = call(owner.id, body.dropLast(1) + ""","preview":true}""")
+            assertEquals(
+                "100000",
+                preview.second
+                    .getValue("after")
+                    .jsonArray
+                    .single()
+                    .jsonObject
+                    .getValue("total")
+                    .jsonPrimitive.content,
+            )
+            assertTrue(ledger(owner.id, id).purchases.isEmpty())
+            val saved = call(owner.id, body, key)
+            assertEquals(200, saved.first)
+            assertEquals(saved, call(owner.id, body, key))
+            assertEquals(409, call(owner.id, body, UUID.randomUUID()).first)
+            assertEquals(404, call(foreign.id, body, key).first)
+
+            val entry = ledger(owner.id, id).purchases.single()
+            val edit = """{"action":"edit_purchase","account":$id,"version":1,"entry":${entry.id},
+            "purchases":[${purchase.replace("50000", "40000")}],"confirmed_at":"$now"}"""
+            assertEquals(200, call(owner.id, edit, UUID.randomUUID()).first)
+            assertEquals(80_000L, ledger(owner.id, id).summarize().purchases.kopecks)
+            val void = """{"action":"void_purchase","account":$id,"version":2,"entry":${entry.id},"confirmed_at":"$now"}"""
+            assertEquals(200, call(owner.id, void, UUID.randomUUID()).first)
+            val journal = call(owner.id, """{"action":"journal","account":$id}""")
+            assertEquals(
+                "true",
+                journal.second
+                    .getValue("entries")
+                    .jsonArray
+                    .single()
+                    .jsonObject
+                    .getValue("voided")
+                    .jsonPrimitive.content,
+            )
+            assertEquals(
+                "0",
+                journal.second
+                    .getValue("total")
+                    .jsonPrimitive.content,
+            )
+            users.saveUser(owner.copy(status = UserStatus.REVOKED), now)
+            assertEquals(403, call(owner.id, body, key).first)
+        }
+
+    @Test
+    fun `postgres dump and restore preserves archived shares and the monthly question`() =
+        runBlocking {
+            val owner = owner(8013)
+            val initial = create(owner.id)
+            val member = initial.participants.first()
+            val draft = purchase(initial, 100)
+            expenses.addPurchases(owner.id, initial.account.revision(), listOf(draft))
+            val archived = expenses.archive(owner.id, ExpenseRevision(initial.account.id, 1), now)
+            val expected = ledger(owner.id, archived.id)
+            val source = postgres.databaseName
+            val destination = "expense_restore"
+            val file = "/tmp/expense-pilot.dump"
+            container("pg_dump", "--username", postgres.username, "--dbname", source, "--format=custom", "--file=$file")
+            container("createdb", "--username", postgres.username, destination)
+            container("pg_restore", "--username", postgres.username, "--dbname", destination, "--exit-on-error", file)
+            val url = postgres.jdbcUrl.substringBeforeLast('/') + "/" + destination
+            CoreDatabase.connect(DatabaseConfig(url, postgres.username, postgres.password, poolSize = 2)).use { restored ->
+                restored.migrate()
+                val found = ExposedExpenseRepository(restored).find(owner.id, archived.id)
+                assertEquals(expected, found)
+                assertEquals(
+                    ExpenseShare(member.id, 34),
+                    found
+                        ?.purchases
+                        ?.single()
+                        ?.shares
+                        ?.first(),
+                )
+                assertFalse(ExpenseReviewRef(owner.id, archived.id) in ExpenseReviewStore(restored).due(expenseReviewDue(archived)))
+            }
+        }
+
+    private fun container(vararg command: String) {
+        val result = postgres.execInContainer(*command)
+        assertEquals(0, result.exitCode, result.stderr)
+    }
+
+    private suspend fun owner(chatId: Long): User =
+        users
+            .createUser(chatId, Gender.UNSPECIFIED, now)
+            .copy(
+                status = UserStatus.ACTIVE,
+                name = "Маша",
+                timezone = zone,
+                onboardedAt = now,
+            ).also { users.saveUser(it, now) }
+
+    private suspend fun create(userId: Long): ExpenseLedger =
+        expenses.create(userId, NewExpenseAccount("Дача", listOf("Маша", "Аня", "Саша"), 0), now)
+
+    private suspend fun ledger(
+        userId: Long,
+        accountId: Long,
+    ): ExpenseLedger = checkNotNull(expenses.find(userId, accountId))
+
+    private fun purchase(
+        ledger: ExpenseLedger,
+        kopecks: Long,
+    ): NewExpensePurchase =
+        NewExpensePurchase(
+            date,
+            "Бензин",
+            ledger.participants.first().id,
+            PurchaseAmount(kopecks, AmountBasis.TOTAL),
+            ledger.participants.reversed().map { it.id },
+        )
+
+    private fun execute(
+        sql: String,
+        vararg arguments: Any?,
+    ) {
+        db.dataSource().connection.use { connection ->
+            connection.prepareStatement(sql).use { statement ->
+                arguments.forEachIndexed { index, value -> statement.setObject(index + 1, value) }
+                statement.executeUpdate()
+            }
+        }
+    }
+}
+
+private fun ExpenseAccount.revision(): ExpenseRevision = ExpenseRevision(id, version)
+
+private fun ExpenseAccount.archivePosition(): ExpenseArchivePosition = ExpenseArchivePosition(checkNotNull(archivedAt), id)
+
+private inline fun assertError(
+    code: ErrorCode,
+    action: () -> Unit,
+) {
+    assertEquals(code, assertThrows<DomainException>(action).error)
+}
+
+private inline fun assertForeignKey(action: () -> Unit) {
+    assertEquals("23503", assertThrows<SQLException>(action).sqlState)
+}

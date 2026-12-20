@@ -1,5 +1,14 @@
 # Internal REST core
 
+## Общие расходы
+
+`POST /internal/v1/expenses/{owner}` вызывается агентом с сервисным токеном. `owner` — ID пользователя из доверенного контекста. Тело JSON задаёт `action` и поля операции. Чтение и предпросмотр не требуют ключа. Изменения требуют UUID в `Idempotency-Key` и `confirmed_at` в формате ISO-8601 для подтверждения сроком один час. `monthly_keep` использует ключ без срока карточки. Доступ проверяется до повторной выдачи квитанции.
+
+- Чтение — `accounts`, `archive_list`, `snapshot`, `journal`, `purchase_entry`, `repayment_entry`, `monthly_status`. Для счёта передаётся `account`, для записи — `entry`. Журнал принимает `filter`, `limit` и `cursor`. Курсор журнала связан с владельцем, счётом, версией и фильтром.
+- Создание и изменения — `create`, `purchase`, `repayment`, `edit_purchase`, `edit_repayment`, `void_purchase`, `void_repayment`, `add_person`, `rename_person`, `leave_person`, `return_person`, `category`, `archive`, `reopen`, `monthly_keep`. Изменения существующего счёта передают `account` и `version`. Предпросмотр запрашивается с `preview: true`, дубли обозначаются полем `duplicate`, повторная запись требует `force: true`.
+- Покупка содержит дату, описание, ID плательщика, исходную сумму в копейках, признак `per_participant`, список ID участников и необязательную категорию. Возврат содержит дату, отправителя, получателя и сумму в копейках. Успех возвращает JSON. Ошибки содержат `error.code`, включая `invalid_arguments`, `not_found`, `user_inactive`, `confirmation_stale`, `confirmation_required` и `invalid_state`.
+- `owner_person` связывает владельца с участником счёта через `entry`. `categorize` принимает название категории и ID выбранных покупок в `entries`. Предпросмотр возвращает выбранные записи, а подтверждение передаёт их ID и версию счёта.
+
 Статус: утверждён владельцем 2026-11-02 (этап 1). Решения и причины — `docs/DECISIONS.md`, раздел 11. Схема данных — `docs/database.md`.
 
 Работают `/health`, поиск, активация, профиль, список, отзыв и восстановление пользователей; создание, список и отзыв инвайтов; запись usage, статистика и чтение отключённой квоты; поиск доставки по сообщению и snooze по кнопке. Изменяющие REST-запросы используют `Idempotency-Key`. Bearer-токен проверяется на `/internal/*` и `/mcp`.

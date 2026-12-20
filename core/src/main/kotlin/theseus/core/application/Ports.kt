@@ -106,6 +106,12 @@ fun interface HealthProbe {
 
 /** Канал доставки уведомлений пользователю. v1 — Telegram. */
 interface Notifier {
+    suspend fun sendWithButtons(
+        chatId: Long,
+        text: String,
+        buttons: List<NotificationButton>,
+    ): NotifyResult = send(chatId, text)
+
     suspend fun send(
         chatId: Long,
         text: String,
@@ -117,6 +123,11 @@ interface Notifier {
         text: String,
     ): NotifyResult
 }
+
+data class NotificationButton(
+    val label: String,
+    val callback: String,
+)
 
 sealed interface NotifyResult {
     data class Sent(

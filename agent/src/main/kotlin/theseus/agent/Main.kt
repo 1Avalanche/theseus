@@ -55,6 +55,7 @@ fun main() {
     val store = JdbcAgentStore.connect(config.databaseUrl, config.databaseUser, config.databasePassword, config.journalKey, clock)
     store.migrate()
     val operations = OutgoingOperations(store, core)
+    val expenses = theseus.agent.expense.ExpenseFlow(core, store, clock)
     val mcpOperations = theseus.agent.system.McpOperations(store, core)
     val reminderActions = theseus.agent.pipeline.ReminderActions(core, store, mcpOperations, ReplyRenderer(texts), texts, clock)
     val llm =
@@ -83,6 +84,7 @@ fun main() {
             systemCore = core,
             onboarding = onboarding,
             modelContextTokens = config.contextTokens,
+            expenses = expenses,
         )
     TelegramLogging.install()
     val rawBot = createTelegramBot(config.telegramBotToken)
@@ -110,6 +112,7 @@ fun main() {
                 reminderActions = reminderActions,
                 dialogs = store.dialogs,
                 clock = clock,
+                expenses = expenses,
             )
         val pollingJob =
             TelegramBotRunner(
@@ -121,6 +124,7 @@ fun main() {
                 config.adminChatId,
                 chatLocks,
                 replyLinks = theseus.agent.system.ReminderReplyLinks(store, store.dialogs, clock),
+                expenses = expenses,
             ).run(scope)
         monitor.start(scope, pollingJob)
         pollingJob.join()
