@@ -27,6 +27,8 @@ internal class ExpenseIntentTool {
 
     fun definition(text: String) = if (explicitCreate.containsMatchIn(text)) full else existing
 
+    fun deleteRequested(text: String): Boolean = explicitDelete.containsMatchIn(text)
+
     fun rejectsCreate(
         calls: List<ToolCall>,
         text: String,
@@ -42,6 +44,12 @@ internal class ExpenseIntentTool {
                 "(?iuU)(?<!\\bне )\\b(открой|открыть|заведи|завести|создай|создать|сделай|сделать)" +
                     "(?:\\s+(?:нам|мне|нов[а-я]+|общ[а-я]+|совместн[а-я]+|отдельн[а-я]+|ещ[её]|один|одну|пожалуйста)){0,6}" +
                     "\\s+(сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*|общие\\s+(траты|расходы))\\b",
+            )
+        val explicitDelete =
+            Regex(
+                "(?iuU)(?<!\\bне )\\b(удали|удалить|сотри|стереть)\\s+" +
+                    "(?:(?:навсегда|этот|общий|архивный|открытый)\\s+)*" +
+                    "(?:сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*)\\b",
             )
     }
 }

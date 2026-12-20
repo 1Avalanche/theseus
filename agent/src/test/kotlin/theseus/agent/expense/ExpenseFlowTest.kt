@@ -36,6 +36,51 @@ import java.util.UUID
 
 class ExpenseFlowTest {
     @Test
+    fun `deleting either status requires confirmation and only submits once`() =
+        runTest {
+            val raw = """{"action":"delete_account","account":"Дача"}"""
+            for (archived in listOf(false, true)) {
+                val core = FixtureCore(archived = archived)
+                val flow = flow(core, InMemoryAgentStore())
+                val named = if (archived) ExpenseLink(8) else null
+                val card = flow.intent(user, "delete", raw, named, now, allowDelete = true)
+                assertTrue(card.text.contains("Записей в журнале: 1"))
+                assertTrue(card.text.contains("Непогашенных долгов нет"))
+                assertTrue(core.commits.isEmpty())
+                val button = card.buttons.single().first()
+                assertEquals("Удалить навсегда", button.text)
+                val first = flow.callback(Incoming("delete-first", user.chatId, callback = button.data), user)
+                val replay = flow.callback(Incoming("delete-replay", user.chatId, callback = button.data), user)
+                assertEquals("Удалил счёт и его историю.", first.text)
+                assertEquals(first.text, replay.text)
+                assertEquals(1, core.commits.size)
+            }
+        }
+
+    @Test
+    fun `model cannot turn a request to remove a purchase into account deletion`() =
+        runTest {
+            val core = FixtureCore()
+            val llm =
+                FakeLlm(
+                    ChatMessage(
+                        Role.ASSISTANT,
+                        null,
+                        listOf(
+                            ToolCall("1", EXPENSE_TOOL, """{"action":"delete_account","account":"Дача"}"""),
+                        ),
+                    ),
+                )
+            val result =
+                requireNotNull(
+                    handler(llm, flow(core, InMemoryAgentStore()))
+                        .handleReply(user.chatId, "удали покупку из счета Дача", "delete"),
+                )
+            assertTrue(result.buttons.isEmpty())
+            assertTrue(core.requests.none { it.string("action") == "delete_account" })
+        }
+
+    @Test
     fun `short expense messages and explicit reminder requests select different tools`() {
         val flow = flow(FixtureCore(), InMemoryAgentStore())
         assertTrue(flow.separateTools("аня - 3000 еда", null))
@@ -457,6 +502,7 @@ class ExpenseFlowTest {
         val commits = mutableListOf<UUID>()
         private var monthlyPending = true
 
+        @Suppress("CyclomaticComplexMethod") // Независимые фикстуры REST-ответов.
         override suspend fun request(
             method: String,
             path: String,
@@ -479,6 +525,8 @@ class ExpenseFlowTest {
             val third = if (fullSplit) """,{"person":12,"kopecks":0}""" else ""
             val response =
                 when {
+                    request.string("action") == "delete_account" ->
+                        if (request.boolean("preview")) json("""{"snapshot":$state,"entry_count":1}""") else json("""{"deleted":true}""")
                     request.string("action") == "monthly_status" -> json("""{"pending":$monthlyPending}""")
                     request.string("action") == "monthly_keep" -> {
                         monthlyPending = false

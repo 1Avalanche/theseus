@@ -94,6 +94,28 @@ internal class ExpenseRender(
         return (listOf(header) + noPurchases + lines).joinToString("\n")
     }
 
+    fun deletePreview(
+        snapshot: JsonObject,
+        count: Long,
+    ): String {
+        val account = snapshot.obj("account")
+        val header =
+            text(
+                "delete_preview",
+                "name" to account.string("name").orEmpty(),
+                "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
+                "id" to account.requiredNumber("id").toString(),
+                "count" to count.toString(),
+            )
+        val debts =
+            if (snapshot.rows("transfers").isEmpty()) {
+                listOf(text("delete_no_debt"))
+            } else {
+                transferLines(snapshot, ExpensePeople(snapshot), hasPurchases = false)
+            }
+        return (listOf(header) + debts + text("delete_confirm")).joinToString("\n")
+    }
+
     private fun transferLines(
         snapshot: JsonObject,
         people: ExpensePeople,

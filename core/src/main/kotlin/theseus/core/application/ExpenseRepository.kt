@@ -140,4 +140,10 @@ interface ExpenseRepository {
         ownerId: Long,
         revision: ExpenseRevision,
     ): ExpenseAccount
+
+    /** Удаляет открытый или архивный счёт по подтверждённой версии. */
+    suspend fun delete(
+        ownerId: Long,
+        revision: ExpenseRevision,
+    )
 }

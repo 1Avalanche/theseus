@@ -86,18 +86,18 @@ internal class ExpenseCards(
         event: String,
         request: JsonObject,
         core: SystemCore,
-    ): RestReply {
+    ): Pair<RestReply, Boolean> {
         // Старая версия не должна пытаться отправить расходы своим общим восстановителем REST.
         val (operation, saved) =
             store.beginOperation(
                 Outgoing(UUID.randomUUID(), event, LOCAL_METHOD, SUBMISSION_PATH, request, user.id),
                 RestReply(SUBMITTED, JsonObject(emptyMap())),
             )
-        if (saved != null && saved.status != SUBMITTED) return saved
+        if (saved != null && saved.status != SUBMITTED) return saved to true
         val result = core.request("POST", "/expenses/${user.id}", operation.body, operation.id)
         if (result.status >= SERVER_ERROR) throw IllegalStateException("Запись расходов временно недоступна")
         store.finishOperation(operation.id, result)
-        return result
+        return result to false
     }
 
     fun linked(

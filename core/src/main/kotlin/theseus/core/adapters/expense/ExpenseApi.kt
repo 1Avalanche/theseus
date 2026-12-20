@@ -101,7 +101,11 @@ class ExpenseApi(
                 owner,
             )
         return operations.execute(operation, clock.instant(), authorize = {
-            if (request.action == "create") repository.listActive(owner) else service.find(owner, requireNotNull(request.account))
+            if (request.action in setOf("create", "delete_account")) {
+                repository.listActive(owner)
+            } else {
+                service.find(owner, requireNotNull(request.account))
+            }
         }) {
             if (request.action != "monthly_keep") service.requireConfirmation(Instant.parse(requireNotNull(request.confirmedAt)))
             OperationReply(HttpStatusCode.OK.value, change(owner, request).toString())
@@ -208,20 +212,10 @@ class ExpenseApi(
         buildJsonObject {
             val account = ledger.account
             if (request.version != account.version) throw DomainException(ErrorCode.CONFIRMATION_STALE)
-            if (!account.isActive && request.action != "reopen") throw DomainException(ErrorCode.INVALID_STATE)
+            if (!account.isActive && request.action !in setOf("reopen", "delete_account")) throw DomainException(ErrorCode.INVALID_STATE)
             put("snapshot", ledger.json())
             when (request.action) {
-                "purchase", "edit_purchase" -> {
-                    val drafts = request.purchases.map { service.previewPurchase(ledger, it.draft()) }
-                    require(drafts.isNotEmpty())
-                    if (request.action == "edit_purchase") {
-                        require(drafts.size == 1)
-                        put("before", existingEntry(ledger, request))
-                    }
-                    put("after", drafts.array { it.json() })
-                    put("batch_total", drafts.fold(0L) { total, purchase -> Math.addExact(total, purchase.totalKopecks) })
-                    put("duplicate", request.action == "purchase" && service.duplicatePurchases(ledger, drafts).isNotEmpty())
-                }
+                "purchase", "edit_purchase" -> previewPurchases(ledger, request)
                 "repayment", "edit_repayment" -> {
                     val draft = service.previewRepayment(ledger, requireNotNull(request.repayment).draft())
                     if (request.action == "edit_repayment") put("before", existingEntry(ledger, request))
@@ -230,10 +224,26 @@ class ExpenseApi(
                 }
                 "void_purchase", "void_repayment" -> put("before", existingEntry(ledger, request))
                 "categorize" -> put("after", service.categoryPurchases(ledger, request.entries, request.names).array { it.json() })
+                "delete_account" -> put("entry_count", ledger.purchases.size.toLong() + ledger.repayments.size)
                 "archive", "reopen", "category", "add_person", "rename_person", "leave_person", "return_person", "owner_person" -> Unit
                 else -> invalid()
             }
         }
+
+    private fun kotlinx.serialization.json.JsonObjectBuilder.previewPurchases(
+        ledger: ExpenseLedger,
+        request: ExpenseRequest,
+    ) {
+        val drafts = request.purchases.map { service.previewPurchase(ledger, it.draft()) }
+        require(drafts.isNotEmpty())
+        if (request.action == "edit_purchase") {
+            require(drafts.size == 1)
+            put("before", existingEntry(ledger, request))
+        }
+        put("after", drafts.array { it.json() })
+        put("batch_total", drafts.fold(0L) { total, purchase -> Math.addExact(total, purchase.totalKopecks) })
+        put("duplicate", request.action == "purchase" && service.duplicatePurchases(ledger, drafts).isNotEmpty())
+    }
 
     @Suppress("CyclomaticComplexMethod") // Диспетчер команд с явным соответствием методам репозитория.
     private suspend fun change(
@@ -256,6 +266,10 @@ class ExpenseApi(
                 ).json()
         }
         val revision = ExpenseRevision(requireNotNull(request.account), requireNotNull(request.version))
+        if (request.action == "delete_account") {
+            repository.delete(owner, revision)
+            return buildJsonObject { put("deleted", true) }
+        }
         val entry = { requireNotNull(request.entry) }
         when (request.action) {
             "purchase" -> service.applyPurchases(owner, revision, request.purchases.map(PurchaseInput::draft), request.force)

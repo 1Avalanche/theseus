@@ -26,6 +26,14 @@ internal class ExpenseConfirmations(
         source: Instant,
         candidates: List<JsonObject>,
     ): BotReply {
+        fun label(account: JsonObject): String {
+            val base = render.accountLabel(account)
+            return if (intent.action == "delete_account") {
+                render.text("delete_choice", "account" to base, "id" to account.requiredNumber("id").toString())
+            } else {
+                base
+            }
+        }
         val buttons =
             candidates.mapIndexed { index, account ->
                 val body =
@@ -33,14 +41,14 @@ internal class ExpenseConfirmations(
                         put("intent", Json.encodeToJsonElement(ExpenseIntent.serializer(), intent))
                         put("account", account.requiredNumber("id"))
                     }
-                listOf(cards.button(user, "$key:choose:$index", render.accountLabel(account), "intent", body, source))
+                listOf(cards.button(user, "$key:choose:$index", label(account), "intent", body, source))
             }
         val descriptions =
             candidates.map {
                 val state = read(user, request("snapshot", it.requiredNumber("id")))
                 render.text(
                     "choice_line",
-                    "account" to render.accountLabel(it),
+                    "account" to label(it),
                     "people" to
                         state.rows("people").joinToString(", ") { person ->
                             person.string("name").orEmpty()
@@ -66,6 +74,9 @@ internal class ExpenseConfirmations(
         val beforeWrite = read(user, JsonObject(body + ("preview" to JsonPrimitive(true))))
         val snapshot = beforeWrite.obj("snapshot")
         val action = body.string("action")
+        if (action == "delete_account") {
+            return confirm(user, key, body, render.deletePreview(snapshot, beforeWrite.requiredNumber("entry_count")))
+        }
         val duplicate = beforeWrite.boolean("duplicate")
         val former = beforeWrite["before"] as? JsonObject
         val after = beforeWrite.rows("after")
@@ -108,6 +119,7 @@ internal class ExpenseConfirmations(
                 duplicate -> "force"
                 action == "archive" -> "archive"
                 action == "reopen" -> "reopen"
+                action == "delete_account" -> "delete_confirm"
                 else -> "confirm"
             }
         val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", body, clock.instant())
