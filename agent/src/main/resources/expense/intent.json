@@ -2,7 +2,7 @@
   "type":"object",
   "required":["action"],
   "properties":{
-    "action":{"type":"string","enum":["accounts","archive_list","create","view","journal","purchase","repayment","edit_purchase","edit_repayment","void_purchase","void_repayment","archive","reopen","category","categorize","add_person","rename_person","leave_person","return_person","owner_person"]},
+    "action":{"type":"string","enum":["accounts","archive_list","create","view","journal","purchase","repayment","edit_purchase","edit_repayment","void_purchase","void_repayment","archive","reopen","delete_account","category","categorize","add_person","rename_person","leave_person","return_person","owner_person"]},
     "account":{"type":"string","description":"Название счёта или события, если оно названо"},
     "name":{"type":"string"},"names":{"type":"array","items":{"type":"string"}},"ownerPosition":{"type":"integer"},
     "person":{"type":"string"},"number":{"type":"integer"},"numbers":{"type":"array","items":{"type":"integer"}},"category":{"type":"string"},"date":{"type":"string"},

@@ -346,6 +346,30 @@ class ExposedExpenseRepository(
             account.reopen(requireActiveAccountRoom()).also { saveState(it) }
         }
 
+    override suspend fun delete(
+        ownerId: Long,
+        revision: ExpenseRevision,
+    ) {
+        withOwner(ownerId) {
+            val account = account(revision.accountId) ?: throw DomainException(ErrorCode.NOT_FOUND)
+            if (account.version != revision.version) throw DomainException(ErrorCode.CONFIRMATION_STALE)
+            check(update("delete from expense_accounts where user_id=? and id=?", ownerId, account.id) == 1)
+            // Снимки содержат удалённые данные. Старые UUID остаются заблокированными, включая ключ создания.
+            update(
+                """with removed as (
+                       delete from operation_results where user_id=? and
+                       case when operation like 'POST /expenses/%'
+                           then (result->>'body')::jsonb #>> '{account,id}' = ?
+                           else false end
+                       returning id
+                   )
+                   insert into erased_operations(id) select id from removed on conflict do nothing""",
+                ownerId,
+                account.id.toString(),
+            )
+        }
+    }
+
     private suspend fun <T> withOwner(
         ownerId: Long,
         block: ExpenseRows.(User) -> T,

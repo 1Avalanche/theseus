@@ -32,13 +32,10 @@ class DatabaseOperations(
                 it.setLong(1, request.id.mostSignificantBits xor request.id.leastSignificantBits)
                 it.execute()
             }
-            val erased =
-                jdbc.prepareStatement("select 1 from erased_operations where id=?").use {
-                    it.setObject(1, request.id)
-                    it.executeQuery().use { row -> row.next() }
-                }
-            if (erased) return@atomic OperationReply(410, """{"error":{"code":"user_erased","message":"Данные удалены"}}""")
+            if (jdbc.isErased(request.id)) return@atomic erasedReply
             authorize()
+            // Удаление могло завершиться, пока повтор ждал блокировку владельца в authorize.
+            if (jdbc.isErased(request.id)) return@atomic erasedReply
             val existing =
                 jdbc
                     .prepareStatement(
@@ -82,3 +79,11 @@ class DatabaseOperations(
             }
         }
 }
+
+private val erasedReply = OperationReply(410, """{"error":{"code":"user_erased","message":"Данные удалены"}}""")
+
+private fun Connection.isErased(id: java.util.UUID): Boolean =
+    prepareStatement("select 1 from erased_operations where id=?").use {
+        it.setObject(1, id)
+        it.executeQuery().use { row -> row.next() }
+    }

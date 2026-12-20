@@ -23,6 +23,7 @@ data class DialogEntry(
     val id: Long,
     val role: Role,
     val content: String,
+    val eventId: String? = null,
 ) {
     fun message(): ChatMessage = ChatMessage(role, content)
 }

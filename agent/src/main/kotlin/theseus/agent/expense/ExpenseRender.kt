@@ -33,17 +33,26 @@ internal class ExpenseRender(
         vararg fields: Pair<String, String>,
     ): String = texts.get(key, fields.toMap())
 
+    fun accountLabel(account: JsonObject): String =
+        text(
+            "account_line",
+            "name" to account.string("name").orEmpty(),
+            "date" to account.string("created_at").orEmpty().substringBefore('T'),
+            "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
+        )
+
     fun summary(
         snapshot: JsonObject,
         view: String,
     ): String {
         val name = snapshot.obj("account").string("name").orEmpty()
+        val count = snapshot.requiredNumber("count")
         val header =
             text(
                 "summary",
                 "name" to name,
                 "total" to money(snapshot.requiredNumber("total")),
-                "count" to snapshot.requiredNumber("count").toString(),
+                "count" to count.toString(),
                 "people" to snapshot.rows("people").size.toString(),
             )
         val people = ExpensePeople(snapshot)
@@ -79,25 +88,57 @@ internal class ExpenseRender(
                             "balance" to money(it.requiredNumber("balance")),
                         )
                     }
-                else ->
-                    snapshot
-                        .rows("transfers")
-                        .map {
-                            text(
-                                "transfer",
-                                "from" to people.label(it.requiredNumber("from")),
-                                "to" to people.label(it.requiredNumber("to")),
-                                "amount" to money(it.requiredNumber("kopecks")),
-                            )
-                        }.ifEmpty { listOf(text("settled")) }
+                else -> transferLines(snapshot, people, count > 0)
             }
-        val noPurchases = if (snapshot.requiredNumber("count") == 0L) listOf(text("no_purchases")) else emptyList()
+        val noPurchases = if (count == 0L) listOf(text("no_purchases")) else emptyList()
         return (listOf(header) + noPurchases + lines).joinToString("\n")
     }
+
+    fun deletePreview(
+        snapshot: JsonObject,
+        count: Long,
+    ): String {
+        val account = snapshot.obj("account")
+        val header =
+            text(
+                "delete_preview",
+                "name" to account.string("name").orEmpty(),
+                "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
+                "id" to account.requiredNumber("id").toString(),
+                "count" to count.toString(),
+            )
+        val debts =
+            if (snapshot.rows("transfers").isEmpty()) {
+                listOf(text("delete_no_debt"))
+            } else {
+                transferLines(snapshot, ExpensePeople(snapshot), hasPurchases = false)
+            }
+        return (listOf(header) + debts + text("delete_confirm")).joinToString("\n")
+    }
+
+    private fun transferLines(
+        snapshot: JsonObject,
+        people: ExpensePeople,
+        hasPurchases: Boolean,
+    ): List<String> =
+        snapshot
+            .rows("transfers")
+            .map {
+                text(
+                    "transfer",
+                    "from" to people.label(it.requiredNumber("from")),
+                    "to" to people.label(it.requiredNumber("to")),
+                    "amount" to money(it.requiredNumber("kopecks")),
+                )
+            }.ifEmpty {
+                val hasRepayments = snapshot.rows("balances").any { (it.number("sent") ?: 0) > 0 }
+                if (hasPurchases || hasRepayments) listOf(text("settled")) else emptyList()
+            }
 
     fun entry(
         snapshot: JsonObject,
         row: JsonObject,
+        compact: Boolean = false,
     ): String {
         val people = ExpensePeople(snapshot)
         val day = row.string("date").orEmpty()
@@ -114,7 +155,7 @@ internal class ExpenseRender(
                             )
                         }
                     text(
-                        "purchase",
+                        if (compact) "purchase_compact" else "purchase",
                         "date" to day,
                         "description" to row.string("description").orEmpty(),
                         "total" to money(row.requiredNumber("total")),

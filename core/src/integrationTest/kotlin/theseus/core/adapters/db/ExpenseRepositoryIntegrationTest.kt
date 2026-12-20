@@ -474,6 +474,69 @@ class ExpenseRepositoryIntegrationTest {
         }
 
     @Test
+    fun `confirmed account deletion removes active and archived accounts and retires old receipts`() =
+        testApplication {
+            val owner = owner(8020)
+            val foreign = owner(8021)
+            val clock = Clock.fixed(now, ZoneOffset.UTC)
+            val api = ExpenseApi(ExpenseService(expenses, clock), DatabaseOperations(db), clock, ExpenseReviewStore(db))
+            application { routing { api.install(this) } }
+
+            suspend fun call(
+                userId: Long,
+                body: String,
+                key: UUID? = null,
+            ): Pair<Int, JsonObject> {
+                val response =
+                    client.post("/internal/v1/expenses/$userId") {
+                        contentType(ContentType.Application.Json)
+                        key?.let { header("Idempotency-Key", it.toString()) }
+                        setBody(body)
+                    }
+                return response.status.value to Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }
+
+            for (archived in listOf(false, true)) {
+                val create = """{"action":"create","name":"Дача","names":["Маша","Аня"],"confirmed_at":"$now"}"""
+                val creationKey = UUID.randomUUID()
+                val initial = call(owner.id, create, creationKey)
+                assertEquals(200, initial.first)
+                val id =
+                    initial.second
+                        .getValue("account")
+                        .jsonObject
+                        .getValue("id")
+                        .jsonPrimitive.content
+                        .toLong()
+                val ledger = ledger(owner.id, id)
+                expenses.addPurchases(owner.id, ledger.account.revision(), listOf(purchase(ledger, 101)))
+                if (archived) expenses.archive(owner.id, ExpenseRevision(id, 1), now)
+                val version = if (archived) 2 else 1
+                val request = """{"action":"delete_account","account":$id,"version":$version,"confirmed_at":"$now"}"""
+                val preview = call(owner.id, request.dropLast(1) + ""","preview":true}""")
+                assertEquals(200, preview.first)
+                assertEquals(
+                    "1",
+                    preview.second
+                        .getValue("entry_count")
+                        .jsonPrimitive.content,
+                )
+                assertEquals(409, call(owner.id, request.replace("\"version\":$version", "\"version\":0"), UUID.randomUUID()).first)
+                val deletionKey = UUID.randomUUID()
+                assertEquals(404, call(foreign.id, request, deletionKey).first)
+                val deleted = call(owner.id, request, deletionKey)
+                assertEquals(200, deleted.first)
+                assertEquals(setOf("deleted"), deleted.second.keys)
+                assertEquals(deleted, call(owner.id, request, deletionKey))
+                assertEquals(410, call(owner.id, create, creationKey).first)
+                assertNull(expenses.find(owner.id, id))
+                assertTrue(expenses.listActive(owner.id).none { it.id == id })
+                assertTrue(expenses.listArchive(owner.id, null, 10).none { it.id == id })
+                assertFalse(ExpenseReviewStore(db).pending(ExpenseReviewRef(owner.id, id)))
+            }
+        }
+
+    @Test
     fun `postgres dump and restore preserves archived shares and the monthly question`() =
         runBlocking {
             val owner = owner(8013)

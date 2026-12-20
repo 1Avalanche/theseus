@@ -2,11 +2,13 @@ package theseus.agent.expense
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import theseus.agent.llm.ToolCall
 import theseus.agent.llm.ToolDefinition
 import theseus.agent.texts.Texts
 import java.time.Instant
@@ -18,12 +20,56 @@ internal const val EXPENSE_TOOL = "expense_intent"
 internal const val EXPENSE_ROUTE = "route_expense"
 internal val expenseJson = Json { ignoreUnknownKeys = true }
 
-internal fun expenseDefinition() =
+/** Создание доступно только по явной просьбе в текущей реплике. */
+internal class ExpenseIntentTool {
+    private val full = expenseDefinition()
+    private val existing = expenseDefinition(allowCreate = false)
+
+    fun definition(text: String) = if (explicitCreate.containsMatchIn(text)) full else existing
+
+    fun deleteRequested(text: String): Boolean = explicitDelete.containsMatchIn(text)
+
+    fun rejectsCreate(
+        calls: List<ToolCall>,
+        text: String,
+    ): Boolean {
+        val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL } ?: return false
+        if (explicitCreate.containsMatchIn(text)) return false
+        return runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson).action }.getOrNull() == "create"
+    }
+
+    private companion object {
+        val explicitCreate =
+            Regex(
+                "(?iuU)(?<!\\bне )\\b(открой|открыть|заведи|завести|создай|создать|сделай|сделать)" +
+                    "(?:\\s+(?:нам|мне|нов[а-я]+|общ[а-я]+|совместн[а-я]+|отдельн[а-я]+|ещ[её]|один|одну|пожалуйста)){0,6}" +
+                    "\\s+(сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*|общие\\s+(траты|расходы))\\b",
+            )
+        val explicitDelete =
+            Regex(
+                "(?iuU)(?<!\\bне )\\b(удали|удалить|сотри|стереть)\\s+" +
+                    "(?:(?:навсегда|этот|общий|архивный|открытый)\\s+)*" +
+                    "(?:сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*)\\b",
+            )
+    }
+}
+
+internal fun expenseDefinition(allowCreate: Boolean = true) =
     ToolDefinition(
         EXPENSE_TOOL,
         Texts.resourceText("expense/intent.md").trim(),
-        Json.parseToJsonElement(Texts.resourceText("expense/intent.json")).jsonObject,
+        expenseSchema(allowCreate),
     )
+
+private fun expenseSchema(allowCreate: Boolean): JsonObject {
+    val schema = Json.parseToJsonElement(Texts.resourceText("expense/intent.json")).jsonObject
+    if (allowCreate) return schema
+    val properties = schema.obj("properties")
+    val action = properties.obj("action")
+    val actions = action.getValue("enum") as JsonArray
+    val withoutCreate = JsonObject(action + ("enum" to JsonArray(actions.filterNot { it == JsonPrimitive("create") })))
+    return JsonObject(schema + ("properties" to JsonObject(properties + ("action" to withoutCreate))))
+}
 
 internal fun expenseRouteDefinition() =
     ToolDefinition(
@@ -81,7 +127,42 @@ internal data class ExpenseLink(
     val entries: List<EntryLink> = emptyList(),
     val draft: ExpenseIntent? = null,
     val source: String? = null,
+    val choices: List<AccountChoice> = emptyList(),
 )
+
+@Serializable
+internal data class AccountChoice(
+    val id: Long,
+    val name: String,
+    val active: Boolean,
+)
+
+/** Номер и статус относятся к порядку именно выданного списка. */
+internal fun List<AccountChoice>.resolve(text: String): AccountChoice? {
+    val answer = text.normalizedExpenseName().trimEnd('.', '!')
+    if (answer.isBlank()) return null
+    val match = accountAnswer.matchEntire(answer)
+    if (match == null) return singleOrNull { it.name.normalizedExpenseName() == answer }
+    val ordinal = match.groupValues[1]
+    val position =
+        when (ordinal) {
+            "первому", "первый" -> 0
+            "второму", "второй" -> 1
+            "третьему", "третий" -> 2
+            else -> ordinal.toIntOrNull()?.minus(1)
+        }
+    val status = match.groupValues[2]
+    val eligible = { candidate: AccountChoice ->
+        status.isEmpty() || candidate.active == (status.startsWith("актив") || status.startsWith("открыт"))
+    }
+    return if (position == null) singleOrNull(eligible) else getOrNull(position)?.takeIf(eligible)
+}
+
+private val accountAnswer =
+    Regex(
+        "(?:к\\s+)?(?:(\\d+|первому|первый|второму|второй|третьему|третий)(?:\\s*,?\\s*)?)?" +
+            "(активному|активный|открытому|открытый|архивному|архивный)?",
+    )
 
 @Serializable
 internal data class EntryLink(
@@ -220,10 +301,9 @@ internal class ExpenseDrafts(
         val selected =
             when {
                 item.people != null -> people.ids(item.people)
-                item.all && membersChanged != null && LocalDate.parse(date) < membersChanged -> clarify("backdated")
-                item.all -> people.active()
-                before != null -> before.rows("shares").map { it.requiredNumber("person") }
-                else -> clarify("split")
+                before != null && !item.all && item.except.isEmpty() -> before.rows("shares").map { it.requiredNumber("person") }
+                membersChanged != null && LocalDate.parse(date) < membersChanged -> clarify("backdated")
+                else -> people.active()
             }
         val excluded = people.ids(item.except)
         val remaining = selected - excluded.toSet()
