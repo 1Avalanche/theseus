@@ -25,7 +25,10 @@ object McpServerFactory {
     const val OPERATION_META_KEY = "theseus/operation_id"
     const val CONFIRMATION_META_KEY = "theseus/confirmation"
 
-    fun create(tools: ReminderTools): Server {
+    fun create(
+        tools: ReminderTools,
+        expenses: theseus.core.adapters.expense.ExpenseApi? = null,
+    ): Server {
         val server =
             Server(
                 Implementation(name = "theseus-core", version = "1"),
@@ -41,6 +44,13 @@ object McpServerFactory {
                         (request.meta?.json?.get(OPERATION_META_KEY) as? kotlinx.serialization.json.JsonPrimitive)?.content,
                         request.meta?.json?.get(CONFIRMATION_META_KEY) as? kotlinx.serialization.json.JsonObject,
                     ).toResult()
+            }
+        }
+        if (expenses != null) {
+            server.addTool(loadTool("expense_overview")) { request ->
+                val account = (request.arguments?.get("account") as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull
+                val reply = expenses.mcp(request.userId(), account)
+                ToolOutcome(reply.body, reply.status != io.ktor.http.HttpStatusCode.OK.value).toResult()
             }
         }
         return server

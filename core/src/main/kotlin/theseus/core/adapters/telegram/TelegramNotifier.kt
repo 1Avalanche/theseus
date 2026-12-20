@@ -8,9 +8,12 @@ import dev.inmo.tgbotapi.bot.exceptions.TooMuchRequestsException
 import dev.inmo.tgbotapi.extensions.api.send.sendTextMessage
 import dev.inmo.tgbotapi.types.ChatId
 import dev.inmo.tgbotapi.types.RawChatId
+import dev.inmo.tgbotapi.types.buttons.InlineKeyboardButtons.CallbackDataInlineKeyboardButton
+import dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import theseus.core.adapters.monitoring.DeliverySignal
+import theseus.core.application.NotificationButton
 import theseus.core.application.Notifier
 import theseus.core.application.NotifyResult
 import java.io.IOException
@@ -29,18 +32,29 @@ class TelegramNotifier(
     override suspend fun send(
         chatId: Long,
         text: String,
-    ): NotifyResult = sendNotification(chatId, text, null)
+    ): NotifyResult = sendNotification(chatId, text, emptyList())
 
     override suspend fun send(
         chatId: Long,
         text: String,
         deliveryId: Long,
-    ): NotifyResult = sendNotification(chatId, text, deliveryId)
+    ): NotifyResult =
+        sendNotification(
+            chatId,
+            text,
+            listOf("15m", "1h", "tmr").map { NotificationButton(texts.get("snooze.$it"), "snz:$deliveryId:$it") },
+        )
+
+    override suspend fun sendWithButtons(
+        chatId: Long,
+        text: String,
+        buttons: List<NotificationButton>,
+    ): NotifyResult = sendNotification(chatId, text, buttons)
 
     private suspend fun sendNotification(
         chatId: Long,
         text: String,
-        deliveryId: Long?,
+        buttons: List<NotificationButton>,
     ): NotifyResult {
         if (clock.instant().epochSecond < signal.retryAt) {
             return NotifyResult.Failed("telegram: ожидание повтора", permanent = false)
@@ -49,14 +63,11 @@ class TelegramNotifier(
             val message =
                 withTimeoutOrNull(60_000) {
                     val keyboard =
-                        deliveryId?.let { id ->
-                            dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup(
+                        buttons.takeIf { it.isNotEmpty() }?.let {
+                            InlineKeyboardMarkup(
                                 listOf(
-                                    listOf("15m", "1h", "tmr").map { option ->
-                                        dev.inmo.tgbotapi.types.buttons.InlineKeyboardButtons.CallbackDataInlineKeyboardButton(
-                                            texts.get("snooze.$option"),
-                                            "snz:$id:$option",
-                                        )
+                                    it.map { button ->
+                                        CallbackDataInlineKeyboardButton(button.label, button.callback)
                                     },
                                 ),
                             )

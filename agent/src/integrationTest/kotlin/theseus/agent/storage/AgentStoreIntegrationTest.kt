@@ -37,6 +37,50 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `expense confirmation resumes the committed request with the same UUID after restart`() =
+        runTest {
+            val user = CoreUser(977, 9977, "active", "Маша", "female", "UTC")
+            val cardId = UUID.randomUUID()
+            val payload =
+                Json
+                    .parseToJsonElement(
+                        """{"mode":"confirm","at":"${clock.instant()}","request":{"action":"archive","account":1,"version":0}}""",
+                    ).jsonObject
+            val answer =
+                Json
+                    .parseToJsonElement(
+                        """{"account":{"id":1,"name":"Дача","version":1,"archived_at":"${clock.instant()}"},
+               "total":0,"count":0,"people":[],"transfers":[]}""",
+                    ).jsonObject
+            val sent = mutableListOf<UUID>()
+            val endpoint =
+                SystemCore { _, _, _, operation ->
+                    sent += requireNotNull(operation)
+                    if (sent.size == 1) throw java.io.IOException("Потерян ответ после коммита")
+                    RestReply(200, answer)
+                }
+            val input = Incoming("archive-click", user.chatId, callback = "ex:y:$cardId")
+            store(pool()).use { journal ->
+                journal.beginOperation(
+                    Outgoing(cardId, "expense-fixture:card", "EXPENSE_LOCAL", "/expense/card", payload, user.id),
+                    RestReply(200, JsonObject(emptyMap())),
+                )
+                val flow = theseus.agent.expense.ExpenseFlow(endpoint, journal, clock)
+                assertThrows<java.io.IOException> { flow.callback(input, user) }
+            }
+            store(pool()).use { journal ->
+                OutgoingOperations(journal, endpoint).recover()
+                assertEquals(1, sent.size)
+                val flow = theseus.agent.expense.ExpenseFlow(endpoint, journal, clock)
+                assertTrue(flow.callback(input, user).text.contains("Сохранил"))
+                assertEquals(2, sent.size)
+                assertEquals(sent[0], sent[1])
+                journal.eraseUser(user.id, user.chatId, emptyList())
+                assertEquals(null, journal.findOperation(cardId))
+                assertTrue(journal.eventOperations("expense:$cardId").isEmpty())
+            }
+        }
+
     @Test fun `reply parts persist separately and are erased with the user`() =
         runTest {
             val id = "mixed-reply"

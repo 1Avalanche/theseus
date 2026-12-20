@@ -8,9 +8,9 @@
 
 | Пакет | Содержимое |
 |---|---|
-| `domain` | `reminder` (`Reminder`, `NewReminder`, `When`, `WhenResolver`, расписания и дубли), `user` (`User`, `AdminProfile`, статусы, `Gender`), `DomainException` + `ErrorCode`, `LocalFormats` |
-| `application` | `ReminderService`, `DeliveryService`, `UserService`, `AccountsService`, `HardDeleteService`, `Operations`, `ReminderScheduler`; порты репозиториев, `Notifier`, `HealthProbe`; время — инжектируемый `Clock`. `HardDeleteService` создаётся только для test |
-| `adapters.db` | Exposed + HikariCP + Flyway: `CoreDatabase`, `ExposedUserRepository`, `ExposedInviteRepository`, `ExposedUsageRepository`, `ExposedReminderRepository`, `DatabaseOperations` |
+| `domain` | `reminder` (`Reminder`, `NewReminder`, `When`, `WhenResolver`, расписания и дубли), `expense` (модели общих расходов и расчёты), `user` (`User`, `AdminProfile`, статусы, `Gender`), `DomainException` + `ErrorCode`, `LocalFormats` |
+| `application` | `ReminderService`, `DeliveryService`, `UserService`, `AccountsService`, `HardDeleteService`, `Operations`, `ReminderScheduler`; порты репозиториев, включая `ExpenseRepository`, `Notifier`, `HealthProbe`; время — инжектируемый `Clock`. `HardDeleteService` создаётся только для test |
+| `adapters.db` | Exposed + HikariCP + Flyway: `CoreDatabase`, `ExposedUserRepository`, `ExposedInviteRepository`, `ExposedUsageRepository`, `ExposedReminderRepository`, `ExposedExpenseRepository`, `DatabaseOperations` |
 | `adapters.mcp` | `McpServerFactory`, `ReminderTools`, DTO инструментов |
 | `adapters.http` | `HttpModule`: Bearer-авторизация, `/mcp`, `/health`, REST |
 | `adapters.monitoring` | снимок состояния планировщика, БД, очереди доставок и ошибок Telegram |
@@ -22,6 +22,10 @@
 
 ## Реализовано
 
+- Общие расходы: доменные модели счёта, участников, категорий, покупок, долей и возвратов. Суммы задаются целыми копейками с сохранением способа ввода общей суммы или суммы на участника. Остаток при делении распределяется по порядку добавления. Сводка снимка включает стоимость, суммы по категориям и датам, балансы участников и план переводов. Аннулированные операции исключаются из расчётов. Модель поддерживает архивирование и повторное открытие с проверкой переданного числа активных счетов.
+- Репозиторий общих расходов сохраняет счета, состав, категории, покупки с долями и возвраты в PostgreSQL. Изменения проверяют статус и версию счёта под блокировкой владельца. Сервис предоставляет предпросмотр, проверку дублей и постраничный журнал. REST и инструмент MCP описаны в документации API.
+- Планировщик месячного вопроса использует исходный часовой пояс счёта и хранит срок и состояние доставки в PostgreSQL.
+- При ошибках Telegram 400 и 403 месячный вопрос сохраняет срок следующей попытки `retry_after` через сутки. Изменение профиля позволяет проверить вопрос раньше. После ответа или закрытия повторное нажатие учитывает актуальное состояние счёта.
 - MCP: девять инструментов для создания, чтения, изменения, удаления, snooze, паузы и возобновления напоминаний. Создание проверяет дубли; критичные изменения требуют подтверждения. Изменяющие инструменты используют общий с REST реестр `operation_results`.
 - `find_reminders` ранжирует активные и приостановленные напоминания по текстовому сходству. Необязательный `include_done=true` добавляет завершённые разовые напоминания. Общий предел — 30 записей, при большем количестве возвращается `truncated=true`. Пагинация не реализована.
 - При смене только часа или части суток разового напоминания `update_reminder` сохраняет его исходную локальную дату; прошедший момент возвращает `time_in_past` без изменения записи. Явные дата и относительное время обрабатываются по запросу.
@@ -46,7 +50,7 @@
 
 ## Данные
 
-Схема `core`: `users`, `invites`, `reminders`, `reminder_deliveries`, `llm_usage`, `operation_results`, `erased_operations` — `docs/database.md`. Core мигрирует только эту схему. `V1` создаёт пользователей и напоминания; `V2` — инвайты, usage и результаты операций; `V3` — идентификаторы удалённых операций; `V4` расширяет допустимые виды доставки объединённым плановым и отложенным срабатыванием.
+Схему `core` описывает `docs/database.md`. Core мигрирует только эту схему. `V1` создаёт пользователей и напоминания, `V2` — инвайты, usage и результаты операций, `V3` — идентификаторы удалённых операций. `V4` расширяет допустимые виды доставки, `V5` добавляет общие расходы, `V6` хранит месячные вопросы и время изменения состава.
 
 ## Уведомления
 

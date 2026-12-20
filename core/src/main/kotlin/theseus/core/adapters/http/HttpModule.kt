@@ -30,6 +30,7 @@ class HttpDependencies(
     val mcpServer: Server,
     val accounts: AccountsRoutes? = null,
     val deliveries: DeliveryRoutes? = null,
+    val expenses: theseus.core.adapters.expense.ExpenseApi? = null,
 )
 
 fun Application.coreModule(deps: HttpDependencies) {
@@ -39,6 +40,7 @@ fun Application.coreModule(deps: HttpDependencies) {
     routing {
         deps.accounts?.install(this)
         deps.deliveries?.install(this)
+        deps.expenses?.install(this)
         get("/health") {
             if (deps.health.isHealthy()) {
                 call.respondJson(HttpStatusCode.OK, """{"status":"ok"}""")

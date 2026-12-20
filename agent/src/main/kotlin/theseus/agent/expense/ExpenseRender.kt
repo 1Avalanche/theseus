@@ -1,0 +1,163 @@
+package theseus.agent.expense
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import theseus.agent.texts.Texts
+import java.math.BigDecimal
+import java.text.NumberFormat
+import java.util.Locale
+
+internal class ExpenseRender(
+    private val texts: Texts,
+) {
+    fun confirmationPrompt(
+        action: String?,
+        duplicate: Boolean,
+        category: String,
+    ): String =
+        when (action) {
+            "archive" -> text("archive_confirm")
+            "reopen" -> text("reopen_confirm")
+            "void_purchase", "void_repayment" -> text("void_confirm")
+            "categorize" -> text("category_confirm", "name" to category)
+            else -> text(if (duplicate) "duplicate" else "confirm")
+        }
+
+    fun text(
+        key: String,
+        vararg fields: Pair<String, String>,
+    ): String = texts.get(key, fields.toMap())
+
+    fun summary(
+        snapshot: JsonObject,
+        view: String,
+    ): String {
+        val name = snapshot.obj("account").string("name").orEmpty()
+        val header =
+            text(
+                "summary",
+                "name" to name,
+                "total" to money(snapshot.requiredNumber("total")),
+                "count" to snapshot.requiredNumber("count").toString(),
+                "people" to snapshot.rows("people").size.toString(),
+            )
+        val people = ExpensePeople(snapshot)
+        val lines =
+            when (view) {
+                "category" ->
+                    snapshot.rows("by_category").map {
+                        text(
+                            "subtotal",
+                            "name" to (it.obj("category").string("name") ?: text("uncategorized")),
+                            "total" to money(it.requiredNumber("kopecks")),
+                            "count" to it.requiredNumber("count").toString(),
+                        )
+                    }
+                "date" ->
+                    snapshot.rows("by_date").map {
+                        text(
+                            "subtotal",
+                            "name" to it.string("date").orEmpty(),
+                            "total" to money(it.requiredNumber("kopecks")),
+                            "count" to it.requiredNumber("count").toString(),
+                        )
+                    }
+                "person" ->
+                    snapshot.rows("balances").map {
+                        text(
+                            "person_total",
+                            "name" to people.label(it.requiredNumber("person")),
+                            "paid" to money(it.requiredNumber("paid")),
+                            "share" to money(it.requiredNumber("share")),
+                            "sent" to money(it.requiredNumber("sent")),
+                            "received" to money(it.requiredNumber("received")),
+                            "balance" to money(it.requiredNumber("balance")),
+                        )
+                    }
+                else ->
+                    snapshot
+                        .rows("transfers")
+                        .map {
+                            text(
+                                "transfer",
+                                "from" to people.label(it.requiredNumber("from")),
+                                "to" to people.label(it.requiredNumber("to")),
+                                "amount" to money(it.requiredNumber("kopecks")),
+                            )
+                        }.ifEmpty { listOf(text("settled")) }
+            }
+        val noPurchases = if (snapshot.requiredNumber("count") == 0L) listOf(text("no_purchases")) else emptyList()
+        return (listOf(header) + noPurchases + lines).joinToString("\n")
+    }
+
+    fun entry(
+        snapshot: JsonObject,
+        row: JsonObject,
+    ): String {
+        val people = ExpensePeople(snapshot)
+        val day = row.string("date").orEmpty()
+        val operation =
+            when (row.string("kind")) {
+                "purchase" -> {
+                    val category = snapshot.rows("categories").firstOrNull { it.number("id") == row.number("category") }?.string("name")
+                    val shares =
+                        row.rows("shares").joinToString(", ") {
+                            text(
+                                "share",
+                                "name" to people.label(it.requiredNumber("person")),
+                                "amount" to money(it.requiredNumber("kopecks")),
+                            )
+                        }
+                    text(
+                        "purchase",
+                        "date" to day,
+                        "description" to row.string("description").orEmpty(),
+                        "total" to money(row.requiredNumber("total")),
+                        "payer" to people.label(row.requiredNumber("payer")),
+                        "shares" to shares,
+                        "category" to (category ?: text("uncategorized")),
+                    )
+                }
+                else ->
+                    text(
+                        "repayment",
+                        "date" to day,
+                        "from" to people.label(row.requiredNumber("from")),
+                        "to" to people.label(row.requiredNumber("to")),
+                        "amount" to money(row.requiredNumber("kopecks")),
+                    )
+            }
+        return if (row.boolean("voided")) text("voided", "entry" to operation) else operation
+    }
+}
+
+internal fun money(kopecks: Long): String {
+    val format = NumberFormat.getNumberInstance(Locale.forLanguageTag("ru-RU"))
+    format.maximumFractionDigits = 2
+    format.minimumFractionDigits = if (kopecks % KOPECKS_PER_RUBLE == 0L) 0 else 2
+    return format.format(BigDecimal.valueOf(kopecks, 2)) + " ₽"
+}
+
+internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)?.contentOrNull
+
+internal fun JsonObject.number(key: String): Long? = (get(key) as? JsonPrimitive)?.longOrNull
+
+internal fun JsonObject.requiredNumber(key: String): Long = requireNotNull(number(key))
+
+internal fun JsonObject.boolean(key: String): Boolean = (get(key) as? JsonPrimitive)?.booleanOrNull == true
+
+internal fun JsonObject.obj(key: String): JsonObject = get(key) as? JsonObject ?: JsonObject(emptyMap())
+
+internal fun JsonObject.rows(key: String): List<JsonObject> = (get(key) as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+
+internal fun JsonObject.with(
+    key: String,
+    value: String?,
+) = JsonObject(this + (key to (value?.let(::JsonPrimitive) ?: JsonNull)))
+
+private const val KOPECKS_PER_RUBLE = 100
