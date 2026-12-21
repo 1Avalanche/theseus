@@ -5,7 +5,7 @@
 {"id":"expense-exclude-person","category":"expenses","input":"Маша заплатила 3 000 за ужин, на всех кроме Саши.","expect":{"calls":[{"tool":"expense_intent","args":{"action":"purchase","purchases":[{"all":true,"except":["Саша"]}]}}],"no_mutation":true}}
 {"id":"expense-refund","category":"expenses","input":"Запиши: Аня вернула Маше за поездку 500 рублей.","expect":{"calls":[{"tool":"expense_intent","args":{"action":"repayment","repayment":{"amount":"500","from":"Аня","to":"Маша"}}}],"no_mutation":true}}
 {"id":"expense-balance","category":"expenses","input":"Подбей итоги Дачи, кто кому скидывает?","expect":{"calls":[{"tool":"expense_intent","args":{"action":"view"}}],"no_mutation":true}}
-{"id":"expense-by-category","category":"expenses","input":"На что потратились в поездке? Разбей по категориям.","expect":{"calls":[{"tool":"expense_intent","args":{"action":"view","view":"category"}}],"no_mutation":true}}
+{"id":"expense-final","category":"expenses","input":"отпуск кто кому сколько должен","expect":{"calls":[{"tool":"expense_intent","args":{"action":"view","view":"final"}}],"no_mutation":true}}
 {"id":"expense-no-implicit-create","category":"expenses","input":"Едем на дачу.","expect":{"no_mutation":true}}
 {"id":"expense-direct-list","category":"expenses","input":"покажи все счета","expect":{"calls":[],"no_mutation":true}}
 {"id":"expense-direct-delete-all","category":"expenses","input":"удали все общие счета","expect":{"calls":[],"no_mutation":true}}

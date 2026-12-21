@@ -357,7 +357,7 @@ class ExpenseFlowTest {
         }
 
     @Test
-    fun `model receives real categories and selected category is saved by id`() =
+    fun `hidden categories never enter model context or new purchases`() =
         runTest {
             val core = FixtureCore(categorized = true)
             val model =
@@ -368,17 +368,23 @@ class ExpenseFlowTest {
                 )
             val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(model)))
             handler(llm, flow(core, InMemoryAgentStore())).handleReply(user.chatId, "я за бензин 2000", "message")
-            assertTrue(
-                llm.requests
-                    .single()
-                    .messages
+            val request = llm.requests.single()
+            assertFalse(
+                request.messages
                     .last()
                     .content
                     .orEmpty()
                     .contains("Транспорт"),
             )
+            assertFalse(
+                request.tools
+                    .single { it.name == EXPENSE_TOOL }
+                    .parameters
+                    .toString()
+                    .contains("category"),
+            )
             assertEquals(
-                11L,
+                null,
                 core.requests
                     .single { it.boolean("preview") }
                     .rows("purchases")
@@ -393,7 +399,7 @@ class ExpenseFlowTest {
             val core = FixtureCore(fullSplit = true)
             val raw = """{"action":"purchase","purchases":[{"description":"Пляж","amount":"1000","payer":"Саша"}]}"""
             val reply = flow(core, InMemoryAgentStore()).intent(user, "message", raw, null, now)
-            assertEquals("Счёт: Дача\n2026-07-12 · Пляж · 1 000 ₽ · Без категории\nОплата: Саша", reply.text)
+            assertEquals("Счёт: Дача\n12.07.2026 · Пляж · 1 000 ₽\nОплата: Саша", reply.text)
         }
 
     @Test
@@ -419,9 +425,9 @@ class ExpenseFlowTest {
         val render = ExpenseRender(Texts.load("expense/texts.properties"))
         val empty = JsonObject(snapshot + mapOf("count" to JsonPrimitive(0), "total" to JsonPrimitive(0)))
         assertTrue(render.summary(empty, "brief").endsWith("Покупок пока нет."))
-        assertTrue(render.summary(snapshot, "brief").endsWith("Все рассчитались."))
+        assertTrue(render.summary(snapshot, "final").endsWith("Все рассчитались."))
         val withRepayments = JsonObject(empty + ("balances" to Json.parseToJsonElement("""[{"sent":100}]""")))
-        assertTrue(render.summary(withRepayments, "brief").endsWith("Все рассчитались."))
+        assertTrue(render.summary(withRepayments, "final").endsWith("Все рассчитались."))
     }
 
     @Test
@@ -449,7 +455,8 @@ class ExpenseFlowTest {
                     .data
             val first = flow(core, store).callback(Incoming("callback1", user.chatId, callback = data), user)
             val repeated = flow(core, store).callback(Incoming("callback2", user.chatId, callback = data), user)
-            assertTrue(first.text.contains("Сохранил"))
+            assertEquals("Счет: Дача · Всего: 1 000 ₽", first.text)
+            assertTrue(first.buttons.isEmpty())
             assertEquals("Эта карточка уже обработана.", repeated.text)
             assertEquals(1, core.commits.size)
             assertEquals(1, llm.requests.size)
@@ -580,7 +587,7 @@ class ExpenseFlowTest {
         }
 
     @Test
-    fun `button and text produce the same summary and journal links are owner scoped`() =
+    fun `participant button shows names and journal links are owner scoped`() =
         runTest {
             val store = InMemoryAgentStore()
             val core = FixtureCore()
@@ -599,7 +606,8 @@ class ExpenseFlowTest {
                     ),
                     user,
                 )
-            assertEquals(brief.text, clicked.text)
+            assertEquals(listOf("Маша", "Аня", "Саша"), clicked.buttons.flatten().map { it.text })
+            assertTrue(brief.buttons.flatten().none { it.text in setOf("Кратко", "По категориям") })
             val journal = flow.intent(user, "journal", """{"action":"journal"}""", null, now)
             val key = journal.parts.single().operationKey
             flow.sent(user.id, user.chatId, 501, key)

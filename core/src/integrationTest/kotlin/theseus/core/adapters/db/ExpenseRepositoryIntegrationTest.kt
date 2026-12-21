@@ -466,12 +466,40 @@ class ExpenseRepositoryIntegrationTest {
             assertEquals(404, call(foreign.id, body, key).first)
 
             val entry = ledger(owner.id, id).purchases.single()
+            assertEquals(
+                entry.id.toString(),
+                saved.second
+                    .getValue("applied")
+                    .jsonArray
+                    .single()
+                    .jsonPrimitive.content,
+            )
+            val report = """{"action":"report","account":$id}"""
+            assertEquals(404, call(foreign.id, report).first)
+            assertEquals(
+                entry.id.toString(),
+                call(owner.id, report)
+                    .second
+                    .getValue("purchases")
+                    .jsonArray
+                    .single()
+                    .jsonObject
+                    .getValue("id")
+                    .jsonPrimitive.content,
+            )
             val edit = """{"action":"edit_purchase","account":$id,"version":1,"entry":${entry.id},
             "purchases":[${purchase.replace("50000", "40000")}],"confirmed_at":"$now"}"""
             assertEquals(200, call(owner.id, edit, UUID.randomUUID()).first)
             assertEquals(80_000L, ledger(owner.id, id).summarize().purchases.kopecks)
             val void = """{"action":"void_purchase","account":$id,"version":2,"entry":${entry.id},"confirmed_at":"$now"}"""
             assertEquals(200, call(owner.id, void, UUID.randomUUID()).first)
+            assertTrue(
+                call(owner.id, report)
+                    .second
+                    .getValue("purchases")
+                    .jsonArray
+                    .isEmpty(),
+            )
             val journal = call(owner.id, """{"action":"journal","account":$id}""")
             assertEquals(
                 "true",

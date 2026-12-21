@@ -169,6 +169,7 @@ class ExpenseApi(
                 val ledger = service.find(owner, requireNotNull(request.account))
                 when (request.action) {
                     "snapshot" -> ledger.json()
+                    "report" -> JsonObject(ledger.json() + ("purchases" to ledger.purchases.filterNot { it.voided }.array { it.json() }))
                     "journal" -> journalPage(ledger, request)
                     "monthly_status" ->
                         buildJsonObject {
@@ -317,9 +318,8 @@ class ExpenseApi(
             return buildJsonObject { put("deleted", true) }
         }
         val entry = { requireNotNull(request.entry) }
+        if (request.action in setOf("purchase", "repayment")) return addTransactions(owner, revision, request)
         when (request.action) {
-            "purchase" -> service.applyPurchases(owner, revision, request.purchases.map(PurchaseInput::draft), request.force)
-            "repayment" -> service.applyRepayment(owner, revision, requireNotNull(request.repayment).draft(), request.force)
             "edit_purchase" -> repository.editPurchase(owner, revision, entry(), requireNotNull(request.purchases.singleOrNull()).draft())
             "edit_repayment" -> repository.editRepayment(owner, revision, entry(), requireNotNull(request.repayment).draft())
             "void_purchase" -> repository.editPurchase(owner, revision, entry(), null)
@@ -341,6 +341,21 @@ class ExpenseApi(
             else -> invalid()
         }
         return service.find(owner, revision.accountId).json()
+    }
+
+    private suspend fun addTransactions(
+        owner: Long,
+        revision: ExpenseRevision,
+        request: ExpenseRequest,
+    ): JsonObject {
+        val applied =
+            if (request.action == "purchase") {
+                service.applyPurchases(owner, revision, request.purchases.map(PurchaseInput::draft), request.force).map { it.id }
+            } else {
+                listOf(service.applyRepayment(owner, revision, requireNotNull(request.repayment).draft(), request.force).id)
+            }
+        val snapshot = service.find(owner, revision.accountId).json()
+        return JsonObject(snapshot + ("applied" to applied.array(::JsonPrimitive)))
     }
 
     private suspend fun safe(action: suspend () -> OperationReply): OperationReply =
@@ -388,6 +403,7 @@ class ExpenseApi(
                 "accounts",
                 "archive_list",
                 "snapshot",
+                "report",
                 "journal",
                 "purchase_entry",
                 "repayment_entry",

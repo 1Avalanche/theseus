@@ -150,7 +150,13 @@ internal class ExpenseConfirmations(
         val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", body, issued)
         return cards.linked(
             BotReply(text, listOf(listOf(yes, cards.cancel(yes)))),
-            ExpenseLink(body.number("account"), source = issued.toString(), view = "confirmation", expected = "button"),
+            ExpenseLink(
+                body.number("account"),
+                source = issued.toString(),
+                view = "confirmation",
+                expected = "button",
+                confirmation = yes.data.substringAfterLast(':'),
+            ),
         )
     }
 }

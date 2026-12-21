@@ -3,6 +3,8 @@ package theseus.agent.expense
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
 import theseus.agent.core.CoreUser
 import theseus.agent.system.AgentStore
@@ -192,7 +194,17 @@ internal class ExpenseCards(
                 if (source != null && store.deliveredExpenseEvent(user, source) == null) {
                     null
                 } else {
-                    expenseJson.decodeFromJsonElement(ExpenseLink.serializer(), payload)
+                    val link = expenseJson.decodeFromJsonElement(ExpenseLink.serializer(), payload)
+                    val token = link.confirmation ?: return link
+                    val applied =
+                        store.eventOperations("expense:$token").singleOrNull {
+                            it.first.eventKey == "expense:$token:apply" &&
+                                it.first.userId == user.id &&
+                                it.first.body.number("account") == link.account &&
+                                it.second?.status == STORED
+                        } ?: return link
+                    val result = requireNotNull(applied.second).body
+                    link.copy(entries = applied.first.body.appliedEntries(result), source = null, expected = null, view = "receipt")
                 }
             }
 
@@ -224,13 +236,26 @@ internal fun expenseLinkPayload(key: String): String? =
         else -> null
     }
 
+/** Связь строится только по квитанции подтверждённой операции. */
+internal fun JsonObject.appliedEntries(result: JsonObject): List<EntryLink> {
+    val action = string("action") ?: return emptyList()
+    return when (action) {
+        "purchase", "repayment" ->
+            (result["applied"] as? kotlinx.serialization.json.JsonArray).orEmpty().map {
+                EntryLink(action, it.jsonPrimitive.long)
+            }
+        "edit_purchase", "edit_repayment" -> listOf(EntryLink(action.removePrefix("edit_"), requiredNumber("entry")))
+        else -> emptyList()
+    }
+}
+
 internal fun wholeEntries(
     lines: List<String>,
     limit: Int = 4000,
 ): List<String> =
     buildList {
         val current = StringBuilder()
-        for (line in lines.flatMap { telegramChunks(it, limit) }) {
+        for (line in lines.flatMap { telegramChunks(it, limit).ifEmpty { listOf("") } }) {
             if (current.isNotEmpty() && current.length + line.length + 1 > limit) {
                 add(current.toString())
                 current.clear()

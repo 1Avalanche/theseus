@@ -167,6 +167,7 @@ internal data class ExpenseLink(
     val choices: List<AccountChoice> = emptyList(),
     val view: String? = null,
     val expected: String? = null,
+    val confirmation: String? = null,
 ) {
     fun isFresh(now: Instant): Boolean = source?.let { Instant.parse(it).plus(java.time.Duration.ofHours(1)).isAfter(now) } == true
 }
@@ -240,6 +241,7 @@ internal fun ExpenseLink.context(
         buildJsonObject {
             view?.let { put("last_view", it) }
             expected?.let { put("expected", it) }
+            if (entries.isNotEmpty()) put("entries", JsonArray(entries.map { JsonPrimitive(it.kind) }))
             if (choices.isNotEmpty()) {
                 put(
                     "visible",
@@ -332,7 +334,7 @@ internal class ExpenseDrafts(
             put("kopecks", item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing())
             put("per_participant", item.perParticipant ?: (before?.boolean("per_participant") == true))
             put("people", kotlinx.serialization.json.JsonArray(split.map(::JsonPrimitive)))
-            put("category", purchaseCategory(item.category, before))
+            put("category", before?.number("category"))
         }
     }
 
@@ -345,22 +347,6 @@ internal class ExpenseDrafts(
             put("from", item.from?.let(people::id) ?: before?.number("from") ?: missing())
             put("to", item.to?.let(people::id) ?: before?.number("to") ?: missing())
             put("kopecks", item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing())
-        }
-
-    fun category(name: String): Long =
-        account
-            .rows("categories")
-            .singleOrNull { it.string("name")?.normalizedExpenseName() == name.normalizedExpenseName() }
-            ?.number("id") ?: throw ExpenseClarification("category")
-
-    private fun purchaseCategory(
-        name: String?,
-        before: JsonObject?,
-    ): Long? =
-        when (name?.normalizedExpenseName()) {
-            null -> before?.number("category")
-            "без категории" -> null
-            else -> category(requireNotNull(name))
         }
 
     fun date(input: String): String =
