@@ -272,7 +272,8 @@ class MessageHandler(
         }
         if (NEW_ACCOUNT.matches(text)) return flow.askName(now)
         val continuation = expenseLink ?: turn.recentExpense
-        return flow.continueDeleteScope(user, eventId, text, continuation)
+        return flow.correctAmount(user, eventId, text, continuation)
+            ?: flow.continueDeleteScope(user, eventId, text, continuation)
             ?: flow.continueChoice(user, eventId, text, continuation)
             ?: flow.continueSplit(user, eventId, text, continuation)
             ?: flow.continueDraft(user, eventId, text, continuation)

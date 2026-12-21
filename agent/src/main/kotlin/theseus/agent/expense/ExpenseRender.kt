@@ -10,6 +10,8 @@ import kotlinx.serialization.json.longOrNull
 import theseus.agent.texts.Texts
 import java.math.BigDecimal
 import java.text.NumberFormat
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 internal class ExpenseRender(
@@ -37,7 +39,7 @@ internal class ExpenseRender(
         text(
             "account_line",
             "name" to account.string("name").orEmpty(),
-            "date" to account.string("created_at").orEmpty().substringBefore('T'),
+            "date" to displayDate(account.string("created_at")),
             "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
         )
 
@@ -85,40 +87,7 @@ internal class ExpenseRender(
                 "people" to snapshot.rows("people").size.toString(),
             )
         val people = ExpensePeople(snapshot)
-        val lines =
-            when (view) {
-                "category" ->
-                    snapshot.rows("by_category").map {
-                        text(
-                            "subtotal",
-                            "name" to (it.obj("category").string("name") ?: text("uncategorized")),
-                            "total" to money(it.requiredNumber("kopecks")),
-                            "count" to it.requiredNumber("count").toString(),
-                        )
-                    }
-                "date" ->
-                    snapshot.rows("by_date").map {
-                        text(
-                            "subtotal",
-                            "name" to it.string("date").orEmpty(),
-                            "total" to money(it.requiredNumber("kopecks")),
-                            "count" to it.requiredNumber("count").toString(),
-                        )
-                    }
-                "person" ->
-                    snapshot.rows("balances").map {
-                        text(
-                            "person_total",
-                            "name" to people.label(it.requiredNumber("person")),
-                            "paid" to money(it.requiredNumber("paid")),
-                            "share" to money(it.requiredNumber("share")),
-                            "sent" to money(it.requiredNumber("sent")),
-                            "received" to money(it.requiredNumber("received")),
-                            "balance" to money(it.requiredNumber("balance")),
-                        )
-                    }
-                else -> transferLines(snapshot, people, count > 0)
-            }
+        val lines = if (view == "final") transferLines(snapshot, people, count > 0) else emptyList()
         val noPurchases = if (count == 0L) listOf(text("no_purchases")) else emptyList()
         return (listOf(header) + noPurchases + lines).joinToString("\n")
     }
@@ -170,11 +139,10 @@ internal class ExpenseRender(
         compact: Boolean = false,
     ): String {
         val people = ExpensePeople(snapshot)
-        val day = row.string("date").orEmpty()
+        val day = displayDate(row.string("date"))
         val operation =
             when (row.string("kind")) {
                 "purchase" -> {
-                    val category = snapshot.rows("categories").firstOrNull { it.number("id") == row.number("category") }?.string("name")
                     val shares =
                         row.rows("shares").joinToString(", ") {
                             text(
@@ -190,7 +158,6 @@ internal class ExpenseRender(
                         "total" to money(row.requiredNumber("total")),
                         "payer" to people.label(row.requiredNumber("payer")),
                         "shares" to shares,
-                        "category" to (category ?: text("uncategorized")),
                     )
                 }
                 else ->
@@ -205,6 +172,10 @@ internal class ExpenseRender(
         return if (row.boolean("voided")) text("voided", "entry" to operation) else operation
     }
 }
+
+private val displayFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
+
+internal fun displayDate(value: String?): String = value?.substringBefore('T')?.let { LocalDate.parse(it).format(displayFormat) }.orEmpty()
 
 internal fun money(kopecks: Long): String {
     val format = NumberFormat.getNumberInstance(Locale.forLanguageTag("ru-RU"))

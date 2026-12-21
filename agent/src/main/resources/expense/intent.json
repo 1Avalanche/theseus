@@ -2,17 +2,17 @@
   "type":"object",
   "required":["action"],
   "properties":{
-    "action":{"type":"string","enum":["accounts","archive_list","create","view","journal","purchase","repayment","edit_purchase","edit_repayment","void_purchase","void_repayment","archive","reopen","delete_account","category","categorize","add_person","rename_person","leave_person","return_person","owner_person"]},
+    "action":{"type":"string","enum":["accounts","archive_list","create","view","journal","purchase","repayment","edit_purchase","edit_repayment","void_purchase","void_repayment","archive","reopen","delete_account","add_person","rename_person","leave_person","return_person","owner_person"]},
     "account":{"type":"string","description":"Название счёта или события, если оно названо"},
     "name":{"type":"string"},"names":{"type":"array","items":{"type":"string"}},"ownerPosition":{"type":"integer"},
-    "person":{"type":"string"},"number":{"type":"integer"},"numbers":{"type":"array","items":{"type":"integer"}},"category":{"type":"string"},"date":{"type":"string"},
-    "view":{"type":"string","enum":["brief","category","person","date"]},
+    "person":{"type":"string"},"number":{"type":"integer"},"date":{"type":"string"},
+    "view":{"type":"string","enum":["brief","final","person","date"]},
     "role":{"type":"string","enum":["ANY","PAID","SHARE"]},
     "purchases":{"type":"array","items":{"type":"object","properties":{
       "description":{"type":"string"},"amount":{"type":"string"},"currency":{"type":"string"},"perParticipant":{"type":"boolean"},
       "payer":{"type":"string"},"people":{"type":"array","items":{"type":"string"}},"all":{"type":"boolean"},
       "except":{"type":"array","items":{"type":"string"}},"count":{"type":"integer"},"date":{"type":"string","description":"ISO YYYY-MM-DD либо today/yesterday"},
-      "category":{"type":"string"},"unequal":{"type":"boolean"}
+      "unequal":{"type":"boolean"}
     }}},
     "repayment":{"type":"object","properties":{"amount":{"type":"string"},"currency":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string"}}}
   }
