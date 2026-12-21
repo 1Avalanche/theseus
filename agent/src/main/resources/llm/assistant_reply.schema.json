@@ -10,6 +10,8 @@
         "about",
         "capabilities",
         "clarify",
+        "clarify_expense",
+        "clarify_topic",
         "unsupported",
         "unsupported_recurrence",
         "invalid_date",

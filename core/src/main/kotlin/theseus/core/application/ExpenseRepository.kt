@@ -58,6 +58,19 @@ interface ExpenseRepository {
 
     suspend fun listActive(ownerId: Long): List<ExpenseAccount>
 
+    suspend fun dialogContext(ownerId: Long): List<ExpenseDialogAccount>
+
+    suspend fun deletionSelection(
+        ownerId: Long,
+        scope: ExpenseDeletionScope,
+    ): ExpenseSelection
+
+    suspend fun deleteSelection(
+        ownerId: Long,
+        scope: ExpenseDeletionScope,
+        fingerprint: String,
+    ): Int
+
     suspend fun listArchive(
         ownerId: Long,
         before: ExpenseArchivePosition?,

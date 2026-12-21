@@ -377,6 +377,24 @@ class ReminderActions(
         recordReplyView(user, eventKey, text, data)
     }
 
+    internal suspend fun recentReply(
+        user: CoreUser,
+        eventId: String,
+    ): JsonObject? {
+        val event = store.findEvent(eventId) ?: return null
+        if (!event.delivered || event.snapshot.user?.id != user.id || event.snapshot.input.chatId != user.chatId) return null
+        val text = event.reply?.text ?: return null
+        return store
+            .eventOperations(eventId)
+            .singleOrNull { (operation, result) ->
+                operation.method == "REPLY_VIEW" &&
+                    operation.userId == user.id &&
+                    result?.successful == true &&
+                    result.body.value("reply_text") == text
+            }?.second
+            ?.body
+    }
+
     suspend fun recordReplyView(
         user: CoreUser,
         eventKey: String,

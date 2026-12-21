@@ -54,45 +54,80 @@ class GroupDeletionTest {
 
     @Test fun `production context can select water reminder from full search results after list`() =
         runTest {
-            val rows =
-                kotlinx.serialization.json.JsonArray(
-                    (1..10).map { id ->
-                        kotlinx.serialization.json.Json.parseToJsonElement(
-                            """{"id":$id,"text":"Пить воду $id","kind":"one_time","status":"active","timezone":"Europe/Moscow",
+            for (count in listOf(10, 30)) {
+                searchWithBothDomains(count)
+            }
+        }
+
+    @Suppress("LongMethod") // Проверяем два запроса, комплект инструментов и все строки результата.
+    private suspend fun searchWithBothDomains(count: Int) {
+        val rows =
+            kotlinx.serialization.json.JsonArray(
+                (1..count).map { id ->
+                    kotlinx.serialization.json.Json.parseToJsonElement(
+                        """{"id":$id,"text":"Пить воду $id","kind":"one_time","status":"active","timezone":"Europe/Moscow",
                     "schedule":{"at_local":"2026-11-03T10:00"},"next_at_local":"2026-11-03T10:00",
                     "paused_until_local":null,"snoozed_until_local":null}""",
-                        )
-                    },
-                )
-            val list =
-                kotlinx.serialization.json
-                    .buildJsonObject { put("reminders", rows) }
-                    .toString()
-            val candidates =
-                kotlinx.serialization.json
-                    .buildJsonObject { put("candidates", rows) }
-                    .toString()
-            val core =
-                FakeCore(mapOf(owner.chatId to owner)).apply {
-                    specifications = productionTools().map { ToolSpec(it.name, it.description, it.parameters) }
-                    results += ToolResult(list, false)
-                    results += ToolResult(candidates, false)
-                }
-            val llm =
-                FakeLlm(
-                    ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("list", "list_reminders", "{}"))),
-                    ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("find", "find_reminders", "{\"query\":\"вода\"}"))),
-                    ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("choice", "assistant_reply", "{\"topic\":\"choose_reminder\"}"))),
-                )
-            val handler =
-                MessageHandler(core, llm, PromptBuilder.fromResources(texts), ReplyRenderer(texts), texts, clock, dialogs = FakeDialogs())
-            handler.handle(owner.chatId, "Покажи мои напоминания", "list-event")
-            val reply = handler.handle(owner.chatId, "Удали все напоминания, связанные с водой", "water-event")!!
-            assertTrue(reply.startsWith(texts.get("reply.choose_reminder")), reply)
-            assertEquals(3, llm.requests.size)
-            assertTrue(reply.contains("ID 1"))
-            assertEquals(listOf("list_reminders", "find_reminders"), core.calls.map { it.second })
-        }
+                    )
+                },
+            )
+        val list =
+            kotlinx.serialization.json
+                .buildJsonObject { put("reminders", rows) }
+                .toString()
+        val candidates =
+            kotlinx.serialization.json
+                .buildJsonObject { put("candidates", rows) }
+                .toString()
+        val core =
+            FakeCore(mapOf(owner.chatId to owner)).apply {
+                specifications = productionTools().map { ToolSpec(it.name, it.description, it.parameters) }
+                results += ToolResult(list, false)
+                results += ToolResult(candidates, false)
+            }
+        val llm =
+            FakeLlm(
+                ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("list", "list_reminders", "{}"))),
+                ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("find", "find_reminders", "{\"query\":\"вода\"}"))),
+                ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("choice", "assistant_reply", "{\"topic\":\"choose_reminder\"}"))),
+            )
+        val store = theseus.agent.system.InMemoryAgentStore()
+        val expenses =
+            theseus.agent.expense.ExpenseFlow(
+                theseus.agent.system.SystemCore { _, _, _, _ ->
+                    theseus.agent.system.RestReply(200, kotlinx.serialization.json.JsonObject(emptyMap()))
+                },
+                store,
+                clock,
+            )
+        val dialogs = FakeDialogs().apply { session = session.copy(summary = "s".repeat(1000)) }
+        val handler =
+            MessageHandler(
+                core,
+                llm,
+                PromptBuilder.fromResources(texts),
+                ReplyRenderer(texts),
+                texts,
+                clock,
+                dialogs = dialogs,
+                expenses = expenses,
+            )
+        handler.handle(owner.chatId, "Покажи мои напоминания", "list-event")
+        val reply = handler.handle(owner.chatId, "Удали все напоминания, связанные с водой", "water-event")!!
+        assertTrue(reply.startsWith(texts.get("reply.choose_reminder")), reply)
+        assertEquals(3, llm.requests.size)
+        assertTrue(llm.requests[1].tools.any { it.name == "expense_intent" })
+        assertTrue(llm.requests[2].tools.none { it.name == "expense_intent" })
+        val sent = llm.requests[2].messages.last { it.role == Role.TOOL }
+        assertEquals("find", sent.toolCallId)
+        val packed =
+            kotlinx.serialization.json.Json.parseToJsonElement(
+                requireNotNull(sent.content),
+            ) as kotlinx.serialization.json.JsonObject
+        assertEquals(count, (packed.getValue("candidates") as kotlinx.serialization.json.JsonArray).size)
+        assertTrue(reply.contains("ID 1"))
+        assertEquals(listOf("list_reminders", "find_reminders"), core.calls.map { it.second })
+    }
 
     @Suppress("LongMethod") // Сквозной сценарий: список, поиск, карточка, callback и технический повтор.
     @Test

@@ -17,17 +17,26 @@ import java.time.ZoneId
 import java.util.Locale
 
 internal const val EXPENSE_TOOL = "expense_intent"
-internal const val EXPENSE_ROUTE = "route_expense"
 internal val expenseJson = Json { ignoreUnknownKeys = true }
 
 /** Создание доступно только по явной просьбе в текущей реплике. */
 internal class ExpenseIntentTool {
     private val full = expenseDefinition()
     private val existing = expenseDefinition(allowCreate = false)
+    private val actions =
+        (
+            full.parameters
+                .obj("properties")
+                .obj("action")
+                .getValue("enum") as JsonArray
+        ).toSet()
 
     fun definition(text: String) = if (explicitCreate.containsMatchIn(text)) full else existing
 
-    fun deleteRequested(text: String): Boolean = explicitDelete.containsMatchIn(text)
+    fun approvedAction(call: ToolCall): String? =
+        runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson).action }
+            .getOrNull()
+            ?.takeIf { JsonPrimitive(it) in actions }
 
     fun rejectsCreate(
         calls: List<ToolCall>,
@@ -35,7 +44,7 @@ internal class ExpenseIntentTool {
     ): Boolean {
         val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL } ?: return false
         if (explicitCreate.containsMatchIn(text)) return false
-        return runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson).action }.getOrNull() == "create"
+        return approvedAction(call) == "create"
     }
 
     private companion object {
@@ -44,12 +53,6 @@ internal class ExpenseIntentTool {
                 "(?iuU)(?<!\\bне )\\b(открой|открыть|заведи|завести|создай|создать|сделай|сделать)" +
                     "(?:\\s+(?:нам|мне|нов[а-я]+|общ[а-я]+|совместн[а-я]+|отдельн[а-я]+|ещ[её]|один|одну|пожалуйста)){0,6}" +
                     "\\s+(сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*|общие\\s+(траты|расходы))\\b",
-            )
-        val explicitDelete =
-            Regex(
-                "(?iuU)(?<!\\bне )\\b(удали|удалить|сотри|стереть)\\s+" +
-                    "(?:(?:навсегда|этот|общий|архивный|открытый)\\s+)*" +
-                    "(?:сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*)\\b",
             )
     }
 }
@@ -71,13 +74,6 @@ private fun expenseSchema(allowCreate: Boolean): JsonObject {
     return JsonObject(schema + ("properties" to JsonObject(properties + ("action" to withoutCreate))))
 }
 
-internal fun expenseRouteDefinition() =
-    ToolDefinition(
-        EXPENSE_ROUTE,
-        Texts.resourceText("expense/route.md").trim(),
-        Json.parseToJsonElement("""{"type":"object","properties":{}}""").jsonObject,
-    )
-
 @Serializable
 internal data class ExpenseIntent(
     val action: String,
@@ -94,6 +90,7 @@ internal data class ExpenseIntent(
     val category: String? = null,
     val date: String? = null,
     val role: String? = null,
+    val accountStatus: ExpenseAccountStatus? = null,
 )
 
 @Serializable
@@ -128,6 +125,8 @@ internal data class ExpenseLink(
     val draft: ExpenseIntent? = null,
     val source: String? = null,
     val choices: List<AccountChoice> = emptyList(),
+    val view: String? = null,
+    val expected: String? = null,
 )
 
 @Serializable
@@ -135,7 +134,18 @@ internal data class AccountChoice(
     val id: Long,
     val name: String,
     val active: Boolean,
-)
+) {
+    val status: ExpenseAccountStatus get() = if (active) ExpenseAccountStatus.ACTIVE else ExpenseAccountStatus.ARCHIVED
+}
+
+internal fun JsonObject.accountChoice() = AccountChoice(requiredNumber("id"), string("name").orEmpty(), string("archived_at") == null)
+
+internal fun AccountChoice.matchesDeletion(intent: ExpenseIntent): Boolean =
+    (intent.account == null || name.normalizedExpenseName() == intent.account.normalizedExpenseName()) &&
+        (intent.accountStatus == null || status == intent.accountStatus)
+
+internal fun ExpenseIntent.forChoice(choice: AccountChoice): ExpenseIntent =
+    if (action == "delete_account") copy(account = choice.name, accountStatus = choice.status) else copy(account = null)
 
 /** Номер и статус относятся к порядку именно выданного списка. */
 internal fun List<AccountChoice>.resolve(text: String): AccountChoice? {
@@ -174,14 +184,36 @@ internal class ExpenseClarification(
     val textKey: String,
 ) : IllegalArgumentException()
 
+internal class ExpenseAccessRevoked : IllegalStateException()
+
 internal fun clarify(key: String): Nothing = throw ExpenseClarification(key)
 
-internal fun ExpenseLink.context(texts: Texts): String =
-    if (draft != null) {
-        texts.get("context.expense_draft", mapOf("draft" to Json.encodeToString(draft)))
-    } else {
-        texts.get("context.expense_reply")
-    }
+internal fun ExpenseLink.context(
+    texts: Texts,
+    quoted: Boolean,
+): String {
+    val data =
+        buildJsonObject {
+            view?.let { put("last_view", it) }
+            expected?.let { put("expected", it) }
+            if (choices.isNotEmpty()) {
+                put(
+                    "visible",
+                    JsonArray(
+                        choices.mapIndexed { index, choice ->
+                            buildJsonObject {
+                                put("position", index + 1)
+                                put("name", choice.name)
+                                put("status", if (choice.active) "active" else "archived")
+                            }
+                        },
+                    ),
+                )
+            }
+            draft?.let { put("pending", Json.encodeToJsonElement(ExpenseIntent.serializer(), it)) }
+        }
+    return texts.get(if (quoted) "context.expense_reply" else "context.expense_recent", mapOf("view" to data.toString()))
+}
 
 internal fun String.normalizedExpenseName() = trim().lowercase(Locale.ROOT).replace('ё', 'е')
 

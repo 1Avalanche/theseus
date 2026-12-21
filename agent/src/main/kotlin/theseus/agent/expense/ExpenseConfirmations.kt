@@ -38,10 +38,11 @@ internal class ExpenseConfirmations(
             candidates.mapIndexed { index, account ->
                 val body =
                     buildJsonObject {
-                        put("intent", Json.encodeToJsonElement(ExpenseIntent.serializer(), intent))
+                        put("intent", Json.encodeToJsonElement(ExpenseIntent.serializer(), intent.forChoice(account.accountChoice())))
                         put("account", account.requiredNumber("id"))
                     }
-                listOf(cards.button(user, "$key:choose:$index", label(account), "intent", body, source))
+                val mode = if (intent.action == "delete_account") "delete_intent" else "intent"
+                listOf(cards.button(user, "$key:choose:$index", label(account), mode, body, source))
             }
         val descriptions =
             candidates.map {
@@ -62,18 +63,20 @@ internal class ExpenseConfirmations(
             }
         return cards.linked(
             reply,
-            ExpenseLink(entries = link?.entries.orEmpty(), draft = intent, source = source.toString(), choices = choices),
+            ExpenseLink(entries = link?.entries.orEmpty(), draft = intent, source = source.toString(), choices = choices, view = "choice"),
         )
     }
 
+    @Suppress("CyclomaticComplexMethod") // Карточки строятся из разных вариантов предпросмотра.
     suspend fun preview(
         user: CoreUser,
         key: String,
         body: JsonObject,
     ): BotReply {
         val beforeWrite = read(user, JsonObject(body + ("preview" to JsonPrimitive(true))))
-        val snapshot = beforeWrite.obj("snapshot")
         val action = body.string("action")
+        if (action == "delete_accounts") return group(user, key, body, beforeWrite)
+        val snapshot = beforeWrite.obj("snapshot")
         if (action == "delete_account") {
             return confirm(user, key, body, render.deletePreview(snapshot, beforeWrite.requiredNumber("entry_count")))
         }
@@ -106,6 +109,27 @@ internal class ExpenseConfirmations(
         return confirm(user, key, confirmed, lines.joinToString("\n"), duplicate)
     }
 
+    private suspend fun group(
+        user: CoreUser,
+        key: String,
+        body: JsonObject,
+        preview: JsonObject,
+    ): BotReply {
+        val scope = requireNotNull(body.string("scope"))
+        require(scope in setOf("all", "archive") && preview.string("scope") == scope)
+        val accounts = preview.rows("accounts")
+        if (accounts.isEmpty()) return cards.linked(BotReply(render.text("group_empty.$scope")), ExpenseLink(view = "result"))
+        val wire = body.with("fingerprint", requireNotNull(preview.string("fingerprint")))
+        val label = if (scope == "archive") "archive_clear_confirm" else "delete_confirm"
+        val issued = clock.instant()
+        val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", wire, issued)
+        return cards.linkedJournal(
+            render.groupDeletion(scope, accounts),
+            listOf(listOf(yes, cards.cancel(yes))),
+            ExpenseLink(source = issued.toString(), view = "confirmation", expected = "button"),
+        )
+    }
+
     suspend fun confirm(
         user: CoreUser,
         key: String,
@@ -122,7 +146,11 @@ internal class ExpenseConfirmations(
                 action == "delete_account" -> "delete_confirm"
                 else -> "confirm"
             }
-        val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", body, clock.instant())
-        return BotReply(text, listOf(listOf(yes, cards.cancel(yes))))
+        val issued = clock.instant()
+        val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", body, issued)
+        return cards.linked(
+            BotReply(text, listOf(listOf(yes, cards.cancel(yes)))),
+            ExpenseLink(body.number("account"), source = issued.toString(), view = "confirmation", expected = "button"),
+        )
     }
 }

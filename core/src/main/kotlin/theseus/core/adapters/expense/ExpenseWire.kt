@@ -40,6 +40,8 @@ internal data class ExpenseRequest(
     val cursor: String? = null,
     val limit: Int = 8,
     val filter: FilterInput = FilterInput(),
+    val scope: String? = null,
+    val fingerprint: String? = null,
 )
 
 @Serializable

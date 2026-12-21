@@ -10,6 +10,7 @@ import theseus.agent.pipeline.DialogReplies
 import theseus.agent.texts.Texts
 
 /** Системные события сохраняются до исполнения. Повтор использует исходный снимок и ключи операций. */
+@Suppress("TooManyFunctions") // Общий жизненный цикл системных команд и кнопок.
 class SystemHandler(
     private val core: CoreClient,
     private val store: AgentStore,
@@ -133,11 +134,12 @@ class SystemHandler(
                 } else {
                     BotReply(texts.get("admin.forbidden"))
                 }
-            command == "/timezone" -> onboarding.startChange(user)
-            command == "/expenses" && expenses != null -> expenses.menu(user, input.id)
+            command == "/timezone" -> rememberAction(input, user, command, onboarding.startChange(user))
+            command == "/expenses" && expenses != null ->
+                rememberAction(input, user, texts.get("context.expense_menu"), expenses.menu(user, input.id))
             isZoneSelection(snapshot, command) -> onboarding.handle(snapshot)
             input.callback != null -> callback(input, user)
-            else -> commandReply(input, command)
+            else -> rememberAction(input, user, command, commandReply(input, command))
         }
     }
 
@@ -153,19 +155,32 @@ class SystemHandler(
         input: Incoming,
         user: CoreUser,
     ): BotReply {
-        if (input.callback?.let { it.startsWith("ex:") || it.startsWith("xm:") } == true && expenses != null) {
-            return expenses.callback(input, user)
-        }
         val reply =
-            if (input.callback?.startsWith("snz:") == true) {
-                deliveryActions.callback(input, user)
-            } else {
-                reminderActions?.callback(input, user) ?: BotReply(texts.get("onboarding.stale"))
+            when {
+                input.callback?.let { it.startsWith("ex:") || it.startsWith("xm:") } == true && expenses != null ->
+                    expenses.callback(input, user)
+                input.callback?.startsWith("snz:") == true -> deliveryActions.callback(input, user)
+                else -> reminderActions?.callback(input, user) ?: BotReply(texts.get("onboarding.stale"))
             }
+        val action =
+            when {
+                input.callback?.startsWith("ex:n:") == true -> "context.expense_cancel"
+                input.callback?.startsWith("ex:") == true || input.callback?.startsWith("xm:") == true -> "context.expense_button"
+                else -> "context.button"
+            }
+        return rememberAction(input, user, texts.get(action), reply)
+    }
+
+    private suspend fun rememberAction(
+        input: Incoming,
+        user: CoreUser,
+        action: String,
+        reply: BotReply,
+    ): BotReply {
         dialogs?.let { memory ->
             val now = clock.instant()
             val session = memory.open(user.id, user.chatId, now)
-            memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.USER, texts.get("context.button"), now)
+            memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.USER, action, now)
             memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.ASSISTANT, reply.text, now)
         }
         return reply

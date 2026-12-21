@@ -14,12 +14,14 @@ object ContextBudget {
     fun fits(
         request: LlmRequest,
         limit: Int = LIMIT,
-    ): Boolean =
+    ): Boolean = estimate(request) <= limit
+
+    fun estimate(request: LlmRequest): Int =
         PROTOCOL_RESERVE +
             request.messages.sumOf { message ->
                 MESSAGE_OVERHEAD + size(message.content.orEmpty()) + message.toolCalls.sumOf { size(it.id + it.name + it.argumentsJson) } +
                     size(message.toolCallId.orEmpty())
-            } + request.tools.sumOf { MESSAGE_OVERHEAD + size(it.name + it.description + it.parameters.toString()) } <= limit
+            } + request.tools.sumOf { MESSAGE_OVERHEAD + size(it.name + it.description + it.parameters.toString()) }
 
     fun take(
         text: String,

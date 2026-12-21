@@ -10,6 +10,7 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -30,6 +31,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.postgresql.PostgreSQLContainer
 import theseus.core.adapters.expense.ExpenseApi
 import theseus.core.application.ExpenseArchivePosition
+import theseus.core.application.ExpenseDeletionScope
 import theseus.core.application.ExpenseRevision
 import theseus.core.application.NewExpenseAccount
 import theseus.core.application.NewExpensePurchase
@@ -534,6 +536,132 @@ class ExpenseRepositoryIntegrationTest {
                 assertTrue(expenses.listArchive(owner.id, null, 10).none { it.id == id })
                 assertFalse(ExpenseReviewStore(db).pending(ExpenseReviewRef(owner.id, id)))
             }
+        }
+
+    @Test
+    fun `group delete validates the full scope and replays its receipt after new accounts`() =
+        testApplication {
+            val owner = owner(8030)
+            val foreign = owner(8031)
+            val foreignAccount = create(foreign.id)
+            val clock = Clock.fixed(now, ZoneOffset.UTC)
+            val api = ExpenseApi(ExpenseService(expenses, clock), DatabaseOperations(db), clock, ExpenseReviewStore(db))
+            application { routing { api.install(this) } }
+
+            suspend fun call(
+                body: String,
+                key: UUID? = null,
+                userId: Long = owner.id,
+            ): Pair<Int, JsonObject> {
+                val response =
+                    client.post("/internal/v1/expenses/$userId") {
+                        contentType(ContentType.Application.Json)
+                        key?.let { header("Idempotency-Key", it.toString()) }
+                        setBody(body)
+                    }
+                return response.status.value to Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }
+
+            suspend fun preview(scope: String): JsonObject {
+                val (status, body) = call("""{"action":"delete_accounts","scope":"$scope","preview":true}""")
+                assertEquals(200, status)
+                return body
+            }
+
+            fun apply(
+                scope: String,
+                preview: JsonObject,
+            ): String =
+                """{"action":"delete_accounts","scope":"$scope","fingerprint":${preview.getValue("fingerprint")},"confirmed_at":"$now"}"""
+
+            val create = """{"action":"create","name":"Поездка","names":["Маша","Аня"],"confirmed_at":"$now"}"""
+            val oldKey = UUID.randomUUID()
+            val archived = mutableListOf<Long>()
+            repeat(10) { index ->
+                val (status, result) = call(create, if (index == 0) oldKey else UUID.randomUUID())
+                assertEquals(200, status)
+                val id =
+                    result
+                        .getValue("account")
+                        .jsonObject
+                        .getValue("id")
+                        .jsonPrimitive.content
+                        .toLong()
+                val ledger = ledger(owner.id, id)
+                expenses.addPurchases(owner.id, ledger.account.revision(), listOf(purchase(ledger, 101)))
+                expenses.archive(owner.id, ExpenseRevision(id, 1), now)
+                archived += id
+            }
+            val activeKey = UUID.randomUUID()
+            val activeReceipt = call(create, activeKey)
+            assertEquals(200, activeReceipt.first)
+            val active = expenses.listActive(owner.id).single()
+            val archive = preview("archive")
+            assertEquals(10, archive.getValue("accounts").jsonArray.size)
+            assertEquals(11, preview("all").getValue("accounts").jsonArray.size)
+            assertEquals(400, call("""{"action":"delete_accounts","scope":"all","preview":true,"entries":[]}""").first)
+            assertEquals(400, call("""{"action":"delete_accounts","preview":true}""").first)
+
+            expenses.addCategory(owner.id, active.revision(), "Транспорт")
+            val (contextStatus, context) = call("""{"action":"dialog_context"}""")
+            assertEquals(200, contextStatus)
+            val accountContext =
+                context
+                    .getValue("accounts")
+                    .jsonArray
+                    .single()
+                    .jsonObject
+            assertEquals(setOf("name", "categories"), accountContext.keys)
+            assertEquals(
+                "Транспорт",
+                accountContext
+                    .getValue("categories")
+                    .jsonArray
+                    .single()
+                    .jsonPrimitive.content,
+            )
+            val archiveKey = UUID.randomUUID()
+            val request = apply("archive", archive)
+            assertEquals(409, call(request, UUID.randomUUID(), foreign.id).first)
+            val rollback = OperationRequest(UUID.randomUUID(), "agent", "expense_test", "rollback", owner.id)
+            assertError(ErrorCode.INVALID_STATE) {
+                DatabaseOperations(db).execute(rollback, now, authorize = {}) {
+                    val fingerprint = archive.getValue("fingerprint").jsonPrimitive.content
+                    expenses.deleteSelection(owner.id, ExpenseDeletionScope.ARCHIVE, fingerprint)
+                    throw DomainException(ErrorCode.INVALID_STATE)
+                }
+            }
+            assertEquals(archive, preview("archive"))
+            assertEquals(200, call(create, oldKey).first)
+            val receipt = call(request, archiveKey)
+            assertEquals(200, receipt.first)
+            assertEquals(
+                "10",
+                receipt.second
+                    .getValue("deleted_count")
+                    .jsonPrimitive.content,
+            )
+            archived.forEach { assertNull(expenses.find(owner.id, it)) }
+            assertEquals(410, call(create, oldKey).first)
+            assertEquals(active.id, expenses.listActive(owner.id).single().id)
+            assertEquals(activeReceipt, call(create, activeKey))
+            assertEquals(409, call(apply("archive", preview("archive")), UUID.randomUUID()).first)
+
+            val all = preview("all")
+            val newAccount = create(owner.id)
+            assertEquals(409, call(apply("all", all), UUID.randomUUID()).first)
+            assertEquals(receipt, call(request, archiveKey))
+            assertEquals(409, call(apply("all", preview("all")), archiveKey).first)
+            val allRequest = apply("all", preview("all"))
+            val statuses =
+                coroutineScope {
+                    List(2) { async { call(allRequest, UUID.randomUUID()).first } }.awaitAll()
+                }
+            assertEquals(listOf(200, 409), statuses.sorted())
+            assertNull(expenses.find(owner.id, newAccount.account.id))
+            assertEquals(foreignAccount.account.id, expenses.listActive(foreign.id).single().id)
+            users.saveUser(owner.copy(status = UserStatus.REVOKED), now)
+            assertEquals(403, call(request, archiveKey).first)
         }
 
     @Test

@@ -85,6 +85,7 @@ fun main() {
             onboarding = onboarding,
             modelContextTokens = config.contextTokens,
             expenses = expenses,
+            store = store,
         )
     TelegramLogging.install()
     val rawBot = createTelegramBot(config.telegramBotToken)

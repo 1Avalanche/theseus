@@ -28,8 +28,8 @@ class ReminderReplyLinks(
     ) {
         if (reply.buttons.isNotEmpty() || reply.text.isBlank()) return
         val event = store.findEvent(eventId) ?: return
-        val user = event.snapshot.user ?: return
-        if (user.chatId != chatId || event.snapshot.input.chatId != chatId) return
+        val user = event.snapshot.user?.takeIf { ownsMessage(event, chatId) } ?: return
+        if (TopicExpectations(store).bind(user, messageId, eventId, operationKey)) return
         val now = clock.instant()
         val callback = event.snapshot.input.callback
         if (callback?.startsWith("snz:") == true) {
@@ -50,6 +50,11 @@ class ReminderReplyLinks(
             }
         }
     }
+
+    private fun ownsMessage(
+        event: StoredEvent,
+        chatId: Long,
+    ): Boolean = event.snapshot.user?.chatId == chatId && event.snapshot.input.chatId == chatId
 
     private suspend fun snoozeTarget(
         userId: Long,

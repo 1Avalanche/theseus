@@ -1,8 +1,11 @@
 package theseus.core.adapters.db
 
 import theseus.core.application.ExpenseArchivePosition
+import theseus.core.application.ExpenseDeletionScope
+import theseus.core.application.ExpenseDialogAccount
 import theseus.core.application.ExpenseRepository
 import theseus.core.application.ExpenseRevision
+import theseus.core.application.ExpenseSelection
 import theseus.core.application.NewExpenseAccount
 import theseus.core.application.NewExpensePurchase
 import theseus.core.application.NewExpenseRepayment
@@ -75,6 +78,20 @@ class ExposedExpenseRepository(
                 "select * from expense_accounts where user_id=? and archived_at is null order by id",
                 read = ResultSet::expenseAccount,
             )
+        }
+
+    override suspend fun dialogContext(ownerId: Long): List<ExpenseDialogAccount> =
+        withOwner(ownerId) {
+            query(
+                """select a.id,a.name,c.name as category
+                   from expense_accounts a left join expense_categories c
+                   on (c.user_id,c.account_id)=(a.user_id,a.id)
+                   where a.user_id=? and a.archived_at is null order by a.id,c.id""",
+            ) {
+                getLong("id") to (getString("name") to getString("category"))
+            }.groupBy({ it.first }, { it.second }).values.map { rows ->
+                ExpenseDialogAccount(rows.first().first, rows.mapNotNull { it.second })
+            }
         }
 
     override suspend fun listArchive(
@@ -353,21 +370,56 @@ class ExposedExpenseRepository(
         withOwner(ownerId) {
             val account = account(revision.accountId) ?: throw DomainException(ErrorCode.NOT_FOUND)
             if (account.version != revision.version) throw DomainException(ErrorCode.CONFIRMATION_STALE)
-            check(update("delete from expense_accounts where user_id=? and id=?", ownerId, account.id) == 1)
-            // Снимки содержат удалённые данные. Старые UUID остаются заблокированными, включая ключ создания.
-            update(
-                """with removed as (
-                       delete from operation_results where user_id=? and
-                       case when operation like 'POST /expenses/%'
-                           then (result->>'body')::jsonb #>> '{account,id}' = ?
-                           else false end
-                       returning id
-                   )
-                   insert into erased_operations(id) select id from removed on conflict do nothing""",
-                ownerId,
-                account.id.toString(),
-            )
+            erase(ownerId, account.id)
         }
+    }
+
+    override suspend fun deletionSelection(
+        ownerId: Long,
+        scope: ExpenseDeletionScope,
+    ): ExpenseSelection = withOwner(ownerId) { selection(ownerId, scope) }
+
+    override suspend fun deleteSelection(
+        ownerId: Long,
+        scope: ExpenseDeletionScope,
+        fingerprint: String,
+    ): Int =
+        withOwner(ownerId) {
+            val selection = selection(ownerId, scope)
+            if (selection.fingerprint != fingerprint || selection.accounts.isEmpty()) {
+                throw DomainException(ErrorCode.CONFIRMATION_STALE)
+            }
+            selection.accounts.forEach { erase(ownerId, it.id) }
+            selection.accounts.size
+        }
+
+    private fun ExpenseRows.selection(
+        ownerId: Long,
+        scope: ExpenseDeletionScope,
+    ): ExpenseSelection {
+        val filter = if (scope == ExpenseDeletionScope.ARCHIVE) " and archived_at is not null" else ""
+        val accounts = query("select * from expense_accounts where user_id=?$filter", read = ResultSet::expenseAccount)
+        return ExpenseSelection.of(ownerId, scope, accounts)
+    }
+
+    private fun ExpenseRows.erase(
+        ownerId: Long,
+        id: Long,
+    ) {
+        check(update("delete from expense_accounts where user_id=? and id=?", ownerId, id) == 1)
+        // Старые снимки исчезают, а их UUID остаются заблокированными.
+        update(
+            """with removed as (
+                   delete from operation_results where user_id=? and
+                   case when operation like 'POST /expenses/%'
+                       then (result->>'body')::jsonb #>> '{account,id}' = ?
+                       else false end
+                   returning id
+               )
+               insert into erased_operations(id) select id from removed on conflict do nothing""",
+            ownerId,
+            id.toString(),
+        )
     }
 
     private suspend fun <T> withOwner(
