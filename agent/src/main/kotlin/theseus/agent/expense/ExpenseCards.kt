@@ -13,17 +13,28 @@ import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.replyParts
+import theseus.agent.telegram.telegramChunks
 import java.time.Instant
 import java.util.UUID
 
-private const val LINK_PREFIX = "expense:"
+private const val OLD_LINK_PREFIX = "expense:"
+private const val LINK_PREFIX = "expense-v2:"
 private const val LOCAL_METHOD = "EXPENSE_LOCAL"
 private const val STORED = 200
 private const val SUBMITTED = 202
 private const val SERVER_ERROR = 500
 private const val SUBMISSION_PATH = "/expense/submission"
 
+internal enum class ExpenseCardState {
+    OPEN,
+    CANCELLED,
+    APPLYING,
+    REPLAY,
+    PROCESSED,
+}
+
 /** Черновики, подтверждения и ссылки на отправленные карточки используют зашифрованный журнал. */
+@Suppress("TooManyFunctions")
 internal class ExpenseCards(
     private val store: AgentStore,
     private val render: ExpenseRender,
@@ -61,22 +72,52 @@ internal class ExpenseCards(
                 it.userId == user.id && it.method == LOCAL_METHOD && it.path == "/expense/card"
             }?.body
 
-    suspend fun cancelled(
+    suspend fun cancelOperation(
         user: CoreUser,
         token: UUID,
-        set: Boolean = false,
-    ): Boolean {
-        val key = "expense:$token"
-        if (set) {
-            store.beginOperation(
-                Outgoing(UUID.randomUUID(), "$key:cancel", LOCAL_METHOD, "/expense/cancel", JsonObject(emptyMap()), user.id),
-                RestReply(STORED, JsonObject(emptyMap())),
-            )
-        }
-        return store.eventOperations(key).any { it.first.eventKey == "$key:cancel" }
+        event: String,
+    ) {
+        val body = buildJsonObject { put("event", event) }
+        store.beginOperation(
+            Outgoing(UUID.randomUUID(), "expense:$token:cancel", LOCAL_METHOD, "/expense/cancel", body, user.id),
+            RestReply(STORED, JsonObject(emptyMap())),
+        )
     }
 
-    suspend fun submitted(token: UUID): Boolean = store.eventOperations("expense:$token").any { it.first.path == SUBMISSION_PATH }
+    suspend fun state(
+        token: UUID,
+        event: String,
+    ): ExpenseCardState {
+        val operations = store.eventOperations("expense:$token")
+        val cancellation = operations.singleOrNull { it.first.path == "/expense/cancel" }?.first
+        if (cancellation != null) {
+            return if (cancellation.body.string("event") == event) ExpenseCardState.CANCELLED else ExpenseCardState.PROCESSED
+        }
+        val submission = operations.singleOrNull { it.first.path == SUBMISSION_PATH }?.second ?: return ExpenseCardState.OPEN
+        val source =
+            operations
+                .singleOrNull { it.first.path == "/expense/source" }
+                ?.first
+                ?.body
+                ?.string("event")
+        return when {
+            submission.status == SUBMITTED -> ExpenseCardState.APPLYING
+            source == event -> ExpenseCardState.REPLAY
+            else -> ExpenseCardState.PROCESSED
+        }
+    }
+
+    suspend fun recordSource(
+        user: CoreUser,
+        token: UUID,
+        event: String,
+    ) {
+        val body = buildJsonObject { put("event", event) }
+        store.beginOperation(
+            Outgoing(UUID.randomUUID(), "expense:$token:source", LOCAL_METHOD, "/expense/source", body, user.id),
+            RestReply(STORED, JsonObject(emptyMap())),
+        )
+    }
 
     suspend fun submittedMonthly(event: String): Boolean =
         store.eventOperations(event).any { it.first.eventKey == "$event:monthly" && it.first.path == SUBMISSION_PATH }
@@ -124,11 +165,14 @@ internal class ExpenseCards(
         chatId: Long,
         message: Long,
         key: String?,
+        event: String?,
     ) {
-        if (key == null || !key.startsWith(LINK_PREFIX)) return
-        val link = Json.parseToJsonElement(key.removePrefix(LINK_PREFIX)) as JsonObject
+        val payload = key?.let(::expenseLinkPayload) ?: return
+        val decoded = Json.parseToJsonElement(payload) as JsonObject
+        val link = if (key.startsWith(LINK_PREFIX)) decoded.with("_event", event) else decoded
+        val path = if (key.startsWith(LINK_PREFIX)) "/expense/link/v2" else "/expense/link"
         store.beginOperation(
-            Outgoing(UUID.randomUUID(), "expense-message:$chatId:$message:link", LOCAL_METHOD, "/expense/link", link, userId),
+            Outgoing(UUID.randomUUID(), "expense-message:$chatId:$message:link", LOCAL_METHOD, path, link, userId),
             RestReply(STORED, JsonObject(emptyMap())),
         )
     }
@@ -140,24 +184,45 @@ internal class ExpenseCards(
         store
             .eventOperations("expense-message:${user.chatId}:$message")
             .singleOrNull {
-                it.first.userId == user.id && it.first.path == "/expense/link"
+                it.first.userId == user.id && it.first.path in setOf("/expense/link", "/expense/link/v2")
             }?.first
             ?.body
-            ?.let { Json.decodeFromJsonElement(ExpenseLink.serializer(), it) }
+            ?.let { payload ->
+                val source = payload.string("_event")
+                if (source != null && store.deliveredExpenseEvent(user, source) == null) {
+                    null
+                } else {
+                    expenseJson.decodeFromJsonElement(ExpenseLink.serializer(), payload)
+                }
+            }
 
     fun cancel(accept: Button): Button = Button(render.text("button.cancel"), accept.data.replaceFirst("ex:y:", "ex:n:"))
 }
 
-internal suspend fun AgentStore.expenseDraft(
+internal suspend fun AgentStore.expenseContext(
     user: CoreUser,
     eventId: String,
 ): ExpenseLink? {
-    val event = findEvent(eventId)?.takeIf { it.snapshot.user?.id == user.id && it.delivered } ?: return null
+    val event = deliveredExpenseEvent(user, eventId) ?: return null
     val reply = event.reply ?: return null
-    val key = replyParts(eventId, reply).singleOrNull()?.operationKey ?: return null
-    if (!key.startsWith(LINK_PREFIX)) return null
-    return Json.decodeFromString<ExpenseLink>(key.removePrefix(LINK_PREFIX)).takeIf { it.draft != null }
+    val key = replyParts(eventId, reply).map { it.operationKey }.distinct().singleOrNull() ?: return null
+    val payload = expenseLinkPayload(key) ?: return null
+    return expenseJson.decodeFromString<ExpenseLink>(payload)
 }
+
+private suspend fun AgentStore.deliveredExpenseEvent(
+    user: CoreUser,
+    eventId: String,
+) = findEvent(eventId)?.takeIf {
+    it.snapshot.user?.id == user.id && it.snapshot.input.chatId == user.chatId && it.delivered
+}
+
+internal fun expenseLinkPayload(key: String): String? =
+    when {
+        key.startsWith(LINK_PREFIX) -> key.removePrefix(LINK_PREFIX)
+        key.startsWith(OLD_LINK_PREFIX) -> key.removePrefix(OLD_LINK_PREFIX)
+        else -> null
+    }
 
 internal fun wholeEntries(
     lines: List<String>,
@@ -165,7 +230,7 @@ internal fun wholeEntries(
 ): List<String> =
     buildList {
         val current = StringBuilder()
-        for (line in lines) {
+        for (line in lines.flatMap { telegramChunks(it, limit) }) {
             if (current.isNotEmpty() && current.length + line.length + 1 > limit) {
                 add(current.toString())
                 current.clear()

@@ -1,5 +1,11 @@
 package theseus.agent.expense
 
+import dev.inmo.tgbotapi.bot.TelegramBot
+import dev.inmo.tgbotapi.requests.send.SendTextMessage
+import dev.inmo.tgbotapi.types.MessageId
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -28,6 +34,7 @@ import theseus.agent.system.Incoming
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.finishWithParts
+import theseus.agent.telegram.TelegramBotRunner
 import theseus.agent.texts.Texts
 import java.time.Clock
 import java.time.Instant
@@ -35,6 +42,127 @@ import java.time.ZoneOffset
 import java.util.UUID
 
 class ExpenseFlowTest {
+    @Test
+    fun `direct expense commands keep their scope across replies and restarts`() =
+        runTest {
+            val store = InMemoryAgentStore()
+            val core = FixtureCore()
+            val dialogs = FakeDialogs()
+            val llm = FakeLlm()
+            val reminderCore = FakeCore(mapOf(user.chatId to user))
+            val flow = flow(core, store)
+            val list = requireNotNull(handler(llm, flow, dialogs, reminderCore).handleReply(user.chatId, "покажи все счета", "list"))
+            assertTrue(list.buttons.flatten().any { it.text.startsWith("Дача") })
+            assertTrue(list.buttons.flatten().any { it.text == "Архив" })
+            store.beginEvent(EventSnapshot(Incoming("list", user.chatId), user, null))
+            store.finishWithParts("list", list)
+            val bot = mockk<TelegramBot>()
+            coEvery { bot.execute(any<SendTextMessage>()) } returns mockk { every { messageId } returns MessageId(501) }
+            val runner = TelegramBotRunner(bot, mockk(), mockk(), store, mockk(), 1, expenses = flow)
+            runner.send(user.chatId, requireNotNull(store.findEvent("list")?.reply), "list")
+            assertEquals(null, flow.link(user, 501))
+            store.delivered("list")
+            val restarted = handler(llm, flow(core, store), dialogs, reminderCore)
+            for ((index, turn) in listOf(
+                "удали все" to null,
+                "удали все" to 501L,
+                "удали все общие счета" to null,
+                "удали счет Дача" to null,
+                "удали счет Дача" to 501L,
+            ).withIndex()) {
+                val reply = requireNotNull(restarted.handleReply(user.chatId, turn.first, "turn$index", turn.second))
+                assertTrue(reply.buttons.isNotEmpty())
+            }
+            assertEquals(
+                listOf("delete_accounts", "delete_accounts", "delete_accounts", "delete_account", "delete_account"),
+                core.requests.filter { it.boolean("preview") }.map { it.string("action") },
+            )
+            assertTrue(llm.requests.isEmpty())
+            assertTrue(reminderCore.calls.isEmpty())
+            assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
+    fun `expense reply can clarify but cannot invoke reminder tools`() =
+        runTest {
+            val store = InMemoryAgentStore()
+            val core = FixtureCore()
+            val flow = flow(core, store)
+            val menu = flow.menu(user, "menu")
+            flow.sent(user.id, user.chatId, 501, menu.parts.single().operationKey)
+            val reminderCore = FakeCore(mapOf(user.chatId to user))
+            for (call in listOf(
+                ToolCall("clarify", "assistant_reply", """{"topic":"clarify"}"""),
+                ToolCall("find", "find_reminders", """{"query":"Дача"}"""),
+            )) {
+                val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(call)))
+                val reply =
+                    requireNotNull(
+                        handler(llm, flow, reminderCore = reminderCore)
+                            .handleReply(user.chatId, "а с Дачей что?", "quote-${call.id}", 501),
+                    )
+                assertEquals(texts.get("reply.clarify_expense"), reply.text)
+                assertEquals(
+                    setOf("assistant_reply", EXPENSE_TOOL),
+                    llm.requests
+                        .single()
+                        .tools
+                        .map { it.name }
+                        .toSet(),
+                )
+            }
+            assertTrue(reminderCore.calls.isEmpty())
+            assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
+    fun `archive cleanup shows the complete list before the last keyboard and ignores repeated clicks`() =
+        runTest {
+            val archived =
+                (1..10).joinToString(",") {
+                    """{"id":$it,"name":"Поездка $it","archived_at":"$now"}"""
+                } + """,{"id":20,"name":"${"А".repeat(4200)}","archived_at":"$now"}"""
+            val calls = mutableListOf<Pair<UUID?, JsonObject>>()
+            val core =
+                SystemCore { _, _, body, key ->
+                    val request = requireNotNull(body)
+                    calls += key to request
+                    val answer =
+                        when {
+                            request.string("action") == "archive_list" ->
+                                """{"accounts":[{"id":1,"name":"Поездка 1","archived_at":"$now"}],"cursor":"more"}"""
+                            request.boolean("preview") -> """{"scope":"archive","accounts":[$archived],"fingerprint":"fixture"}"""
+                            else -> """{"scope":"archive","deleted_count":11}"""
+                        }
+                    RestReply(200, json(answer))
+                }
+            val store = InMemoryAgentStore()
+            val flow = ExpenseFlow(core, store, clock)
+            val page = flow.directRequest(user, "archive", ExpenseRequest.ListAccounts(true), null, null, false, now)
+            val clear = page.buttons.flatten().single { it.text == "Очистить архив" }
+            val card = flow.callback(Incoming("clear", user.chatId, callback = clear.data), user)
+            assertTrue(card.parts.size > 1)
+            assertTrue(card.parts.all { it.reply.text.length <= 4000 })
+            assertTrue(card.parts.dropLast(1).all { it.reply.buttons.isEmpty() })
+            assertTrue(card.text.contains("Поездка 10"))
+            assertTrue(calls.all { it.first == null })
+            val (yes, no) =
+                card.parts
+                    .last()
+                    .reply.buttons
+                    .single()
+            val input = Incoming("yes", user.chatId, callback = yes.data, callbackMessageId = 501)
+            assertTrue(flow.callback(input, user).text.contains("Удалил"))
+            val replay = ExpenseFlow(core, store, clock).callback(input, user)
+            assertTrue(replay.text.contains("Удалил"))
+            val next = flow.callback(input.copy(id = "new", callback = no.data), user)
+            assertEquals("Эта карточка уже обработана.", next.text)
+            assertEquals(501L, next.clearKeyboardMessageId)
+            val change = calls.single { it.first != null }.second
+            assertEquals("archive", change.string("scope"))
+            assertEquals("fixture", change.string("fingerprint"))
+        }
+
     @Test
     fun `deleting either status requires confirmation and only submits once`() =
         runTest {
@@ -52,7 +180,7 @@ class ExpenseFlowTest {
                 val first = flow.callback(Incoming("delete-first", user.chatId, callback = button.data), user)
                 val replay = flow.callback(Incoming("delete-replay", user.chatId, callback = button.data), user)
                 assertEquals("Удалил счёт и его историю.", first.text)
-                assertEquals(first.text, replay.text)
+                assertEquals("Эта карточка уже обработана.", replay.text)
                 assertEquals(1, core.commits.size)
             }
         }
@@ -83,9 +211,11 @@ class ExpenseFlowTest {
     @Test
     fun `short expense messages and explicit reminder requests select different tools`() {
         val flow = flow(FixtureCore(), InMemoryAgentStore())
-        assertTrue(flow.separateTools("аня - 3000 еда", null))
-        assertTrue(flow.separateTools("сколько с меня", null))
-        assertFalse(flow.separateTools("напомни завтра оплатить счет", null))
+        assertTrue(theseus.agent.pipeline.explicitTopic("аня - 3000 еда", flow) == theseus.agent.pipeline.DialogTopic.EXPENSE)
+        assertTrue(theseus.agent.pipeline.explicitTopic("сколько с меня", flow) == theseus.agent.pipeline.DialogTopic.EXPENSE)
+        assertFalse(
+            theseus.agent.pipeline.explicitTopic("напомни завтра оплатить счет", flow) == theseus.agent.pipeline.DialogTopic.EXPENSE,
+        )
     }
 
     @Test
@@ -320,7 +450,7 @@ class ExpenseFlowTest {
             val first = flow(core, store).callback(Incoming("callback1", user.chatId, callback = data), user)
             val repeated = flow(core, store).callback(Incoming("callback2", user.chatId, callback = data), user)
             assertTrue(first.text.contains("Сохранил"))
-            assertEquals(first.text, repeated.text)
+            assertEquals("Эта карточка уже обработана.", repeated.text)
             assertEquals(1, core.commits.size)
             assertEquals(1, llm.requests.size)
         }
@@ -377,7 +507,7 @@ class ExpenseFlowTest {
             val draft = flow.callback(Incoming("picked", user.chatId, callback = button.data), user)
             val (accept, cancel) = draft.buttons.single()
             assertTrue(flow.callback(Incoming("cancel", user.chatId, callback = cancel.data), user).text.contains("Отменил"))
-            assertTrue(flow.callback(Incoming("confirm", user.chatId, callback = accept.data), user).text.contains("Отменил"))
+            assertEquals("Эта карточка уже обработана.", flow.callback(Incoming("confirm", user.chatId, callback = accept.data), user).text)
             assertTrue(core.commits.isEmpty())
         }
 
@@ -411,18 +541,25 @@ class ExpenseFlowTest {
         }
 
     @Test
-    fun `ambiguous language routes to expense tools in a separate model round`() =
+    fun `ambiguous language sees both domains in the first round`() =
         runTest {
-            val routed = ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_ROUTE, "{}")))
             val query = ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("2", EXPENSE_TOOL, """{"action":"view"}""")))
-            val llm = FakeLlm(routed, query)
+            val llm = FakeLlm(query)
             val reply =
                 requireNotNull(handler(llm, flow(FixtureCore(), InMemoryAgentStore())).handleReply(user.chatId, "Сведи наш котёл", "route"))
             assertTrue(reply.text.contains("Дача"))
-            assertTrue(llm.requests[0].tools.any { it.name == EXPENSE_ROUTE })
-            assertTrue(llm.requests[0].tools.none { it.name == EXPENSE_TOOL })
-            assertTrue(llm.requests[1].tools.none { it.name == "create_reminder" })
-            assertTrue(llm.requests[1].tools.any { it.name == EXPENSE_TOOL })
+            assertTrue(
+                llm.requests
+                    .single()
+                    .tools
+                    .any { it.name == "create_reminder" },
+            )
+            assertTrue(
+                llm.requests
+                    .single()
+                    .tools
+                    .any { it.name == EXPENSE_TOOL },
+            )
         }
 
     @Test
@@ -480,8 +617,9 @@ class ExpenseFlowTest {
         llm: FakeLlm,
         flow: ExpenseFlow,
         dialogs: DialogStore? = null,
+        reminderCore: FakeCore = FakeCore(mapOf(user.chatId to user)),
     ) = MessageHandler(
-        FakeCore(mapOf(user.chatId to user)),
+        reminderCore,
         llm,
         PromptBuilder.fromResources(texts),
         ReplyRenderer(texts),
@@ -525,6 +663,13 @@ class ExpenseFlowTest {
             val third = if (fullSplit) """,{"person":12,"kopecks":0}""" else ""
             val response =
                 when {
+                    request.string("action") == "delete_accounts" && request.boolean("preview") ->
+                        json(
+                            """{"scope":"all","fingerprint":"fixture","accounts":[{"id":8,"name":"Дача"},
+                            {"id":9,"name":"Поездка","archived_at":"2026-07-12T10:00:00Z"}]}""",
+                        )
+                    request.string("action") == "dialog_context" ->
+                        json("""{"accounts":[{"name":"Дача","categories":["Транспорт"]}]}""")
                     request.string("action") == "delete_account" ->
                         if (request.boolean("preview")) json("""{"snapshot":$state,"entry_count":1}""") else json("""{"deleted":true}""")
                     request.string("action") == "monthly_status" -> json("""{"pending":$monthlyPending}""")

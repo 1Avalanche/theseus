@@ -209,9 +209,27 @@ internal class EvalHarness(
         val renderer = ReplyRenderer(texts)
         val actions = ReminderActions(core, store, McpOperations(store, core), renderer, texts, clock)
         val expenseCore =
-            SystemCore { _, _, _, operation ->
+            SystemCore { _, _, body, operation ->
                 check(operation == null) { "В eval подтверждение расходов не выполняется" }
-                RestReply(200, objectJson("""{"accounts":[]}"""))
+                val response =
+                    when (body?.string("action")) {
+                        "accounts" -> """{"accounts":[{"id":8,"name":"Дача"}]}"""
+                        "dialog_context" -> """{"accounts":[{"name":"Дача","categories":["Еда","Транспорт"]}]}"""
+                        "archive_list" -> """{"accounts":[{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
+                        "delete_accounts" -> {
+                            val scope = body["scope"].toString()
+                            val active = if (body.string("scope") == "all") """{"id":8,"name":"Дача"},""" else ""
+                            """{"scope":$scope,"fingerprint":"eval","accounts":[$active{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
+                        }
+                        "snapshot" ->
+                            """{"account":{"id":8,"name":"Дача","timezone":"Europe/Moscow","version":1,"owner_participant":10},
+                        "people":[{"id":10,"name":"Аня","active":true},{"id":11,"name":"Саша","active":true},
+                        {"id":12,"name":"Маша","active":true}],
+                        "categories":[{"id":1,"name":"Еда"},{"id":2,"name":"Транспорт"}],
+                        "balances":[],"total":0,"count":0}"""
+                        else -> """{"accounts":[]}"""
+                    }
+                RestReply(200, objectJson(response))
             }
         return MessageHandler(
             core,
@@ -224,6 +242,7 @@ internal class EvalHarness(
             dialogs = dialogs,
             systemCore = system,
             usage = usage,
+            store = store,
             expenses =
                 theseus.agent.expense.ExpenseFlow(
                     expenseCore,

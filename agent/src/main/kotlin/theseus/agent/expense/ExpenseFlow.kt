@@ -1,5 +1,6 @@
 package theseus.agent.expense
 
+import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -21,7 +22,7 @@ import java.time.Instant
 import java.util.UUID
 
 /** Модель описывает намерение. Цель, просмотр и подтверждение проходят через код и internal REST. */
-@Suppress("TooManyFunctions")
+@Suppress("TooManyFunctions", "LargeClass") // Координация экранов и операций расходов.
 class ExpenseFlow(
     private val core: SystemCore,
     private val store: AgentStore,
@@ -32,24 +33,16 @@ class ExpenseFlow(
     private val cards = ExpenseCards(store, render)
     private val confirmations = ExpenseConfirmations(cards, render, clock, ::read)
     internal val intentTool = ExpenseIntentTool()
-    internal val route = expenseRouteDefinition()
 
-    internal fun separateTools(
-        text: String,
-        link: ExpenseLink?,
-    ): Boolean = link != null || (allowRouter(text) && expenseWords.containsMatchIn(text))
+    internal fun isTopic(text: String): Boolean = expenseWords.containsMatchIn(text)
 
-    internal fun allowRouter(text: String) = !reminderRequest.containsMatchIn(text)
+    internal fun requestsChange(text: String): Boolean = expenseChange.containsMatchIn(text)
 
     internal fun context(
         link: ExpenseLink,
         texts: Texts,
-    ): String = link.context(texts)
-
-    internal fun accepts(
-        calls: List<ToolCall>,
-        link: ExpenseLink?,
-    ): Boolean = link != null || calls.any { it.name == EXPENSE_TOOL }
+        quoted: Boolean,
+    ): String = link.context(texts, quoted)
 
     internal suspend fun dispatch(
         user: CoreUser,
@@ -58,12 +51,13 @@ class ExpenseFlow(
         link: ExpenseLink?,
         now: Instant,
         text: String,
+        recent: ExpenseLink?,
     ): BotReply {
         val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL }
         return when {
-            call == null || reminderRequest.containsMatchIn(text) -> BotReply(render.text("details"))
+            call == null -> BotReply(render.text("details"))
             intentTool.rejectsCreate(calls, text) -> BotReply(render.text("create_clarify"))
-            else -> intent(user, key, call.argumentsJson, link, now, allowDelete = intentTool.deleteRequested(text))
+            else -> intent(user, key, call.argumentsJson, link, now, recent = recent)
         }
     }
 
@@ -77,15 +71,87 @@ class ExpenseFlow(
         message: Long,
     ): ExpenseLink? = cards.link(user, message)
 
+    internal suspend fun directRequest(
+        user: CoreUser,
+        event: String,
+        command: ExpenseRequest,
+        link: ExpenseLink?,
+        recent: ExpenseLink?,
+        isReply: Boolean,
+        now: Instant,
+    ): BotReply =
+        guarded {
+            when (command) {
+                is ExpenseRequest.ListAccounts -> {
+                    val action = if (command.archive) "archive_list" else "accounts"
+                    accountList(user, event, request(action), render.text("title"))
+                }
+                is ExpenseRequest.DeleteGroup -> deleteGroup(user, event, command, command.resolve(link, recent, isReply), now)
+                is ExpenseRequest.DeleteAccount -> {
+                    val intent = ExpenseIntent("delete_account", account = command.name, accountStatus = command.status)
+                    val target = link ?: recent?.takeIf { command.quoted }
+                    when {
+                        command.quoted && target?.account == null -> BotReply(render.text("delete_target"))
+                        isReply && link == null && command.name == null -> BotReply(render.text("delete_target"))
+                        else -> selectAccount(user, event, intent, target, now, requireSelection = isReply && link == null)
+                    }
+                }
+            }
+        }
+
+    private suspend fun deleteGroup(
+        user: CoreUser,
+        event: String,
+        command: ExpenseRequest.DeleteGroup,
+        scope: String?,
+        now: Instant,
+    ): BotReply =
+        when {
+            scope != null -> confirmations.preview(user, event, request("delete_accounts").with("scope", scope))
+            command.scope != null -> result("delete_scope_conflict")
+            else ->
+                cards.linked(
+                    BotReply(render.text("delete_scope")),
+                    ExpenseLink(view = "choice", source = now.toString(), expected = DELETE_SCOPE_EXPECTATION),
+                )
+        }
+
+    internal suspend fun recent(
+        user: CoreUser,
+        event: String,
+    ): ExpenseLink? = store.expenseContext(user, event)
+
+    internal fun rememberClarification(reply: BotReply): BotReply =
+        cards.linked(reply, ExpenseLink(view = "choice", expected = "expense_target"))
+
+    internal suspend fun continueDeleteScope(
+        user: CoreUser,
+        event: String,
+        text: String,
+        link: ExpenseLink?,
+    ): BotReply? {
+        if (link?.expected != DELETE_SCOPE_EXPECTATION) return null
+        val command = ExpenseRequests.scopeAnswer(text) ?: return null
+        val now = clock.instant()
+        return if (link.source
+                ?.let(Instant::parse)
+                ?.plus(Duration.ofHours(1))
+                ?.isAfter(now) == true
+        ) {
+            directRequest(user, event, command, null, null, isReply = false, now)
+        } else {
+            result("stale")
+        }
+    }
+
     internal suspend fun continueSplit(
         user: CoreUser,
         event: String,
         text: String,
         linked: ExpenseLink?,
-        previous: String?,
     ): BotReply? {
         if (text.trim().trimEnd('.', '!').normalizedExpenseName() != "на всех") return null
-        val link = linked ?: previous?.let { store.expenseDraft(user, it) } ?: return null
+        val link = linked?.takeIf { it.draft != null } ?: return null
         val draft = link.draft?.takeIf { it.action == "purchase" && it.purchases.isNotEmpty() } ?: return null
         val source = link.source?.let(Instant::parse) ?: return null
         if (source.plus(Duration.ofHours(1)) <= clock.instant()) return BotReply(render.text("stale"))
@@ -98,27 +164,42 @@ class ExpenseFlow(
         event: String,
         text: String,
         linked: ExpenseLink?,
-        previous: String?,
     ): BotReply? {
-        val sourceLink = linked ?: previous?.let { store.expenseDraft(user, it) } ?: return null
+        val sourceLink = linked?.takeIf { it.draft != null } ?: return null
         val draft = sourceLink.draft ?: return null
         val selected = sourceLink.choices.resolve(text) ?: return null
         val source = sourceLink.source?.let(Instant::parse) ?: return null
         if (source.plus(Duration.ofHours(1)) <= clock.instant()) return BotReply(render.text("stale"))
-        return runIntent(user, event, draft.copy(account = null), ExpenseLink(selected.id, sourceLink.entries), source)
+        return guarded { runIntent(user, event, draft.forChoice(selected), ExpenseLink(selected.id, sourceLink.entries), source) }
     }
 
     internal suspend fun categoryContext(
         user: CoreUser,
         link: ExpenseLink?,
-    ): String? {
-        val ids = link?.account?.let(::listOf) ?: read(user, request("accounts")).rows("accounts").map { it.requiredNumber("id") }
-        val accounts =
-            ids.map { snapshot(user, it) }.mapNotNull { state ->
-                val names = state.rows("categories").mapNotNull { it.string("name") }
-                if (names.isEmpty()) null else state.obj("account").string("name") to names
+    ): JsonArray? {
+        val account = link?.account
+        val body = if (account == null) request("dialog_context") else request("snapshot", account)
+        val response =
+            try {
+                core.request("POST", path(user), body, null)
+            } catch (_: java.io.IOException) {
+                return null
             }
-        return accounts.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) }
+        if (response.status == HttpStatusCode.Forbidden.value) throw ExpenseAccessRevoked()
+        val data = response.body
+        return when {
+            !response.successful -> null
+            account == null -> data["accounts"] as? JsonArray
+            else ->
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("name", data.obj("account").string("name"))
+                            put("categories", JsonArray(data.rows("categories").mapNotNull { it.string("name")?.let(::JsonPrimitive) }))
+                        },
+                    ),
+                )
+        }
     }
 
     suspend fun sent(
@@ -126,7 +207,8 @@ class ExpenseFlow(
         chatId: Long,
         message: Long,
         key: String?,
-    ) = cards.sent(userId, chatId, message, key)
+        event: String? = null,
+    ) = cards.sent(userId, chatId, message, key, event)
 
     internal suspend fun intent(
         user: CoreUser,
@@ -135,16 +217,22 @@ class ExpenseFlow(
         link: ExpenseLink?,
         now: Instant,
         allowDelete: Boolean = false,
+        recent: ExpenseLink? = null,
     ): BotReply {
         val intent =
             runCatching { expenseJson.decodeFromString<ExpenseIntent>(raw) }.getOrNull()
                 ?: return BotReply(render.text("details"))
-        if (intent.action == "delete_account" && !allowDelete) return BotReply(render.text("delete_explicit"))
-        val source = link?.source?.let(Instant::parse) ?: now
+        if (intent.action == "delete_accounts" || intent.action == "delete_account" && !allowDelete) {
+            return result("delete_explicit")
+        }
+        val target = link ?: recent?.takeIf { intent.account == null && it.view in setOf("summary", "journal") }
+        val source = target?.source?.let(Instant::parse) ?: now
+        if (target?.source != null && source.plus(Duration.ofHours(1)) <= clock.instant()) return result("stale")
         return try {
-            runIntent(user, key, intent, link, source)
+            runIntent(user, key, intent, target, source)
         } catch (issue: ExpenseClarification) {
-            val draft = ExpenseLink(link?.account, link?.entries.orEmpty(), intent, source.toString())
+            val draft =
+                ExpenseLink(target?.account, target?.entries.orEmpty(), intent, source.toString(), view = "draft", expected = issue.textKey)
             cards.linked(BotReply(render.text(issue.textKey)), draft)
         } catch (_: DateTimeException) {
             BotReply(render.text("details"))
@@ -166,15 +254,45 @@ class ExpenseFlow(
             val issued = Instant.parse(requireNotNull(card.string("at")))
             val body = card.obj("request")
             if (mode == "confirm") {
-                if (cards.cancelled(user, token)) return@guarded BotReply(render.text("cancelled"))
-                if (data[1] == "n" && !cards.submitted(token)) {
-                    cards.cancelled(user, token, set = true)
-                    return@guarded BotReply(render.text("cancelled"))
-                }
-                return@guarded commit(user, input.id, token, issued, body)
+                val action = data.getOrNull(1)?.takeIf { it in setOf("y", "n") } ?: clarify("stale")
+                return@guarded resolveConfirmation(user, input, token, issued, body, action)
             }
             showCard(user, input.id, mode, body, issued)
         }
+
+    @Suppress("ReturnCount") // Повторы и обработанные карточки завершаются без новой записи.
+    private suspend fun resolveConfirmation(
+        user: CoreUser,
+        input: Incoming,
+        token: UUID,
+        issued: Instant,
+        body: JsonObject,
+        action: String,
+    ): BotReply {
+        val state = cards.state(token, input.id)
+        val message = input.callbackMessageId
+        when (state) {
+            ExpenseCardState.CANCELLED -> return result("cancelled", message)
+            ExpenseCardState.PROCESSED -> return result("processed", message)
+            ExpenseCardState.APPLYING, ExpenseCardState.REPLAY -> {
+                if (action == "n") return result("processed", message)
+            }
+            ExpenseCardState.OPEN -> {
+                if (issued.plus(Duration.ofHours(1)) <= clock.instant()) return result("stale", message)
+                if (action == "n") {
+                    cards.cancelOperation(user, token, input.id)
+                    return result("cancelled", message)
+                }
+                cards.recordSource(user, token, input.id)
+            }
+        }
+        return commit(user, input.id, token, issued, body).copy(clearKeyboardMessageId = message)
+    }
+
+    private fun result(
+        key: String,
+        message: Long? = null,
+    ): BotReply = cards.linked(BotReply(render.text(key), clearKeyboardMessageId = message), ExpenseLink(view = "result"))
 
     private suspend fun showCard(
         user: CoreUser,
@@ -184,7 +302,10 @@ class ExpenseFlow(
         issued: Instant,
     ): BotReply =
         when (mode) {
-            "intent" -> selectedIntent(user, event, body, issued)
+            "intent", "delete_intent" -> {
+                if (issued.plus(Duration.ofHours(1)) <= clock.instant()) throw ExpenseClarification("stale")
+                selectedIntent(user, event, body, issued)
+            }
             "preview" -> confirmations.preview(user, event, body)
             "view" -> summary(user, event, snapshot(user, body.requiredNumber("account")), body.string("view") ?: "brief")
             "journal" -> journal(user, event, body)
@@ -205,28 +326,45 @@ class ExpenseFlow(
             else -> selectAccount(user, key, intent, link, source)
         }
 
+    @Suppress("ReturnCount") // Отдельные выходы для пустого списка, выбора и подтверждения.
     private suspend fun selectAccount(
         user: CoreUser,
         key: String,
         intent: ExpenseIntent,
         link: ExpenseLink?,
         source: Instant,
+        requireSelection: Boolean = false,
     ): BotReply {
-        if (intent.action == "delete_account" && link?.account == null && intent.account.isNullOrBlank()) {
-            return BotReply(render.text("delete_target"))
-        }
         val candidates = accountCandidates(user, intent, link)
         if (candidates.isEmpty()) {
+            if (intent.action == "delete_account") {
+                return result(if (intent.accountStatus == null) "delete_target" else "delete_status_missing")
+            }
             val reply = if (intent.account == null) render.text("empty") else render.text("account")
             return cards.linked(BotReply(reply), ExpenseLink(draft = intent, source = source.toString()))
         }
-        if (candidates.size > 1) return confirmations.choose(user, key, intent, link, source, candidates)
+        val unnamed = intent.action == "delete_account" && link?.account == null && intent.account.isNullOrBlank()
+        if (candidates.size > 1 || requireSelection || unnamed) return confirmations.choose(user, key, intent, link, source, candidates)
         val selected = candidates.single().requiredNumber("id")
         return try {
-            onAccount(user, key, intent, snapshot(user, selected), link, source)
+            val state = selectedSnapshot(user, selected, intent, link)
+            onAccount(user, key, intent, state, link, source)
         } catch (issue: ExpenseClarification) {
+            if (intent.action == "delete_account") return result(issue.textKey)
             cards.linked(BotReply(render.text(issue.textKey)), ExpenseLink(selected, link?.entries.orEmpty(), intent, source.toString()))
         }
+    }
+
+    private suspend fun selectedSnapshot(
+        user: CoreUser,
+        account: Long,
+        intent: ExpenseIntent,
+        link: ExpenseLink?,
+    ): JsonObject {
+        if (intent.action != "delete_account") return snapshot(user, account)
+        val state = if (link?.isDeletionList() == true) deletionSnapshot(user, account) else snapshot(user, account)
+        validateDeletion(state.obj("account"), intent, link)
+        return state
     }
 
     private suspend fun accountCandidates(
@@ -235,6 +373,7 @@ class ExpenseFlow(
         link: ExpenseLink?,
     ): List<JsonObject> {
         val named = intent.account?.normalizedExpenseName()
+        if (intent.action == "delete_account") return deletionCandidates(user, intent, link)
         if (link?.account != null) {
             val card = snapshot(user, link.account).obj("account")
             if (named != null && named != card.string("name")?.normalizedExpenseName()) throw ExpenseClarification("account")
@@ -251,6 +390,45 @@ class ExpenseFlow(
         }
     }
 
+    private suspend fun deletionCandidates(
+        user: CoreUser,
+        intent: ExpenseIntent,
+        link: ExpenseLink?,
+    ): List<JsonObject> {
+        if (link?.account != null) {
+            val account = snapshot(user, link.account).obj("account")
+            validateDeletion(account, intent, link)
+            return listOf(account)
+        }
+        if (link?.isDeletionList() == true) {
+            return link.choices.filter { it.matchesDeletion(intent) }.map { choice ->
+                val account = deletionSnapshot(user, choice.id).obj("account")
+                validateDeletion(account, intent, link)
+                account
+            }
+        }
+        val name = intent.account?.normalizedExpenseName()
+        val active =
+            if (intent.accountStatus == ExpenseAccountStatus.ARCHIVED) {
+                emptyList()
+            } else {
+                read(user, request("accounts")).rows("accounts").filter { it.accountChoice().matchesDeletion(intent) }
+            }
+        val archived = if (intent.accountStatus == ExpenseAccountStatus.ACTIVE) emptyList() else archiveMatches(user, name)
+        return (active + archived).take(MAX_CHOICES)
+    }
+
+    private suspend fun deletionSnapshot(
+        user: CoreUser,
+        account: Long,
+    ): JsonObject =
+        try {
+            snapshot(user, account)
+        } catch (issue: ExpenseClarification) {
+            if (issue.textKey == "account") clarify("delete_list_stale")
+            throw issue
+        }
+
     private suspend fun selectedIntent(
         user: CoreUser,
         key: String,
@@ -259,7 +437,7 @@ class ExpenseFlow(
     ): BotReply {
         val intent = Json.decodeFromJsonElement(ExpenseIntent.serializer(), body.obj("intent"))
         val link = ExpenseLink(body.requiredNumber("account"))
-        return runIntent(user, key, intent.copy(account = null), link, source)
+        return runIntent(user, key, if (intent.action == "delete_account") intent else intent.copy(account = null), link, source)
     }
 
     private suspend fun create(
@@ -395,6 +573,7 @@ class ExpenseFlow(
         }
     }
 
+    @Suppress("ReturnCount") // Устаревший снимок обрабатывается до чтения квитанции.
     private suspend fun commit(
         user: CoreUser,
         event: String,
@@ -402,11 +581,13 @@ class ExpenseFlow(
         issued: Instant,
         body: JsonObject,
     ): BotReply {
-        if (issued.plus(Duration.ofHours(1)) <= clock.instant() && !cards.submitted(token)) throw ExpenseClarification("stale")
         val wire = JsonObject(body.filterKeys { !it.startsWith('_') }).with("confirmed_at", issued.toString())
         val (result, cached) = cards.submit(user, "expense:$token:apply", wire, core)
         val account = body.number("account")
         val error = result.body.obj("error").string("code")
+        if (body.string("action") == "delete_accounts" && error in setOf("confirmation_stale", "confirmation_required")) {
+            return result("group_stale")
+        }
         if (account != null && error in setOf("confirmation_stale", "invalid_state")) {
             return summary(user, event, snapshot(user, account), "brief", prefix = render.text("stale"))
         }
@@ -415,7 +596,8 @@ class ExpenseFlow(
         val targetId = reply.obj("account").number("id")
         if (cached && targetId != null) snapshot(user, targetId)
         return when {
-            reply.boolean("deleted") -> BotReply(render.text("delete_deleted"))
+            reply.boolean("deleted") -> result("delete_deleted")
+            reply.number("deleted_count") != null -> result("group_deleted")
             draft != null -> {
                 val intent = Json.decodeFromJsonElement(ExpenseIntent.serializer(), draft)
                 runIntent(
@@ -438,7 +620,7 @@ class ExpenseFlow(
         val account = data.getOrNull(2)?.toLongOrNull() ?: throw ExpenseClarification("stale")
         val option = data.getOrNull(1)?.takeIf { it == "a" || it == "k" } ?: clarify("stale")
         if (option == "k" && cards.submittedMonthly(key)) return keepMonthly(user, key, account)
-        if (!read(user, request("monthly_status", account)).boolean("pending")) return BotReply(render.text("monthly_done"))
+        if (!read(user, request("monthly_status", account)).boolean("pending")) return result("monthly_done")
         if (option == "a") {
             val snapshot = snapshot(user, account)
             val body = request("archive", account, snapshot.obj("account").requiredNumber("version"))
@@ -453,7 +635,7 @@ class ExpenseFlow(
         account: Long,
     ): BotReply {
         val saved = checked(cards.submit(user, "$key:monthly", request("monthly_keep", account), core).first)
-        return BotReply(render.text(if (saved.boolean("kept")) "monthly_kept" else "monthly_done"))
+        return result(if (saved.boolean("kept")) "monthly_kept" else "monthly_done")
     }
 
     private suspend fun accountList(
@@ -484,19 +666,27 @@ class ExpenseFlow(
             "accounts"
         ) {
             rows += listOf(button(user, "$key:archive", "archive_list", "accounts", request("archive_list")))
+        } else if (accounts.isNotEmpty()) {
+            rows += listOf(button(user, "$key:clear", "archive_clear", "preview", request("delete_accounts").with("scope", "archive")))
         }
-        return BotReply(if (accounts.isEmpty()) render.text("empty") else title, rows)
+        val view = requireNotNull(body.string("action"))
+        val content = if (accounts.isEmpty()) render.text(if (view == "accounts") "empty" else "archive_empty") else title
+        val visible =
+            accounts.map {
+                AccountChoice(it.requiredNumber("id"), it.string("name").orEmpty(), view == "accounts")
+            }
+        return cards.linked(BotReply(content, rows), ExpenseLink(choices = visible, view = view))
     }
 
     private suspend fun archiveMatches(
         user: CoreUser,
-        name: String,
+        name: String?,
     ): List<JsonObject> {
         val matches = mutableListOf<JsonObject>()
         var cursor: String? = null
         do {
             val page = read(user, request("archive_list").with("cursor", cursor))
-            matches += page.rows("accounts").filter { it.string("name")?.normalizedExpenseName() == name }
+            matches += page.rows("accounts").filter { name == null || it.string("name")?.normalizedExpenseName() == name }
             cursor = page.string("cursor")
         } while (cursor != null && matches.size < MAX_CHOICES)
         return matches.take(MAX_CHOICES)
@@ -532,7 +722,7 @@ class ExpenseFlow(
             }
         val delete =
             button(user, "$key:delete", "delete_account", "preview", request("delete_account", id, account.requiredNumber("version")))
-        return cards.linked(BotReply(content, views + listOf(list) + links + listOf(listOf(delete))), ExpenseLink(id))
+        return cards.linked(BotReply(content, views + listOf(list) + links + listOf(listOf(delete))), ExpenseLink(id, view = "summary"))
     }
 
     private suspend fun journal(
@@ -577,7 +767,11 @@ class ExpenseFlow(
             listOfNotNull(render.text("journal_refreshed").takeIf { refreshed }, header) +
                 lines.ifEmpty { listOf(render.text("empty_journal")) }
         val link =
-            ExpenseLink(account.requiredNumber("id"), entries.map { EntryLink(requireNotNull(it.string("kind")), it.requiredNumber("id")) })
+            ExpenseLink(
+                account.requiredNumber("id"),
+                entries.map { EntryLink(requireNotNull(it.string("kind")), it.requiredNumber("id")) },
+                view = "journal",
+            )
         return cards.linkedJournal(content, switches + buttons, link)
     }
 
@@ -650,18 +844,36 @@ class ExpenseFlow(
     private companion object {
         const val MAX_CHOICES = 8
         const val MAX_ACTIVE_ACCOUNTS = 3
-        val reminderRequest = Regex("(?iuU)(^\\s*напомни\\b|\\bнапоминани[а-я]+\\b)")
         val expenseWords =
             Regex(
-                "(?iuU)\\b(сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*|трат[а-я]*|потрат[а-я]*|" +
-                    "расход[а-я]*|купил[а-я]*|пляж[а-я]*|бензин[а-я]*|скинул[а-я]*|заплати[а-я]*|долж[а-я]*|вернул[а-я]*|" +
+                "(?iuU)\\b(сч[её]т(?:а|у|ом|е|ов|ам|ами|ах|ы)?|общак[а-я]*|складчин[а-я]*|трат[а-я]*|потрат[а-я]*|" +
+                    "расход[а-я]*|покупк[а-я]*|возврат[а-я]*|купил[а-я]*|пляж[а-я]*|бензин[а-я]*|скинул[а-я]*|" +
+                    "заплати[а-я]*|долж[а-я]*|вернул[а-я]*|" +
                     "подбей итог[а-я]*|кто кому|сколько с меня|отдала|отдал)\\b|" +
-                    "^\\s*[а-яё]+\\s*[-–—:]\\s*\\d+",
+                    "(?:^|[:,.;])\\s*[а-яё]+\\s*[-–—:]\\s*\\d+|\\b(?:запиши|добавь)\\b[^?]*\\d",
+            )
+        val expenseChange =
+            Regex(
+                """(?iuU)\d|\b(?:запиши|добавь|заплати\p{L}*|оплати\p{L}*|купил\p{L}*|потратил\p{L}*|""" +
+                    """вернул\p{L}*|отдал\p{L}*|отдала|скинул\p{L}*|исправь|измени|переименуй|удали|отмени|""" +
+                    """архивируй|закрой|открой|верни|перенеси|распредели|раздели|убери|сделай|назначь|создай|заведи)\b""",
             )
         val entryActions = setOf("edit_purchase", "edit_repayment", "void_purchase", "void_repayment")
         val peopleActions = setOf("add_person", "rename_person", "leave_person", "return_person", "owner_person")
-        val readAccountActions = setOf("view", "journal", "delete_account")
+        val readAccountActions = setOf("view", "journal")
     }
+}
+
+private fun ExpenseLink.isDeletionList(): Boolean = view in setOf("accounts", "archive_list") || (view == "choice" && choices.isNotEmpty())
+
+private fun validateDeletion(
+    account: JsonObject,
+    intent: ExpenseIntent,
+    link: ExpenseLink?,
+) {
+    val current = account.accountChoice()
+    if (link?.isDeletionList() == true && current !in link.choices) clarify("delete_list_stale")
+    if (!current.matchesDeletion(intent)) clarify("delete_target")
 }
 
 private fun entryTarget(

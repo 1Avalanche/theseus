@@ -26,6 +26,8 @@ class DialogReplies(
             "about" to "reply.about",
             "capabilities" to "reply.capabilities",
             "clarify" to "reply.clarify",
+            "clarify_expense" to "reply.clarify_expense",
+            "clarify_topic" to "reply.clarify_topic",
             "unsupported" to "reply.unsupported",
             "unsupported_recurrence" to "reply.unsupported_recurrence",
             "invalid_date" to "reply.error.invalid_date",

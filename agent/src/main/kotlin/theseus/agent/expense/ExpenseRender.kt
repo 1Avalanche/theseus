@@ -41,6 +41,35 @@ internal class ExpenseRender(
             "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
         )
 
+    fun groupDeletion(
+        scope: String,
+        accounts: List<JsonObject>,
+    ): List<String> {
+        val names = accounts.associateWith { it.string("name").orEmpty().replace(Regex("[\\p{Cc}\\p{Zl}\\p{Zp}]+"), " ") }
+        val counts = names.values.groupingBy { it.normalizedExpenseName() }.eachCount()
+
+        fun section(
+            key: String,
+            active: Boolean,
+        ): List<String> {
+            val entries =
+                accounts.filter { (it.string("archived_at") == null) == active }.map {
+                    val name = names.getValue(it)
+                    val label =
+                        if (counts[name.normalizedExpenseName()] == 1) {
+                            name
+                        } else {
+                            text("delete_choice", "account" to name, "id" to it.requiredNumber("id").toString())
+                        }
+                    "• $label"
+                }
+            return listOf(text(key)) + entries.ifEmpty { listOf(text("group_empty_section")) }
+        }
+        return listOf(text("group_title.$scope")) +
+            (if (scope == "all") section("group_active", true) else emptyList()) +
+            section("group_archive", false) + listOf(text("group_warning.$scope"))
+    }
+
     fun summary(
         snapshot: JsonObject,
         view: String,

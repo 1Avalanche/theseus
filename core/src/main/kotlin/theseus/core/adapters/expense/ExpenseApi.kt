@@ -16,6 +16,7 @@ import kotlinx.serialization.json.put
 import theseus.core.adapters.canonical
 import theseus.core.application.AccountsService
 import theseus.core.application.ExpenseArchivePosition
+import theseus.core.application.ExpenseDeletionScope
 import theseus.core.application.ExpenseRevision
 import theseus.core.application.NewExpenseAccount
 import theseus.core.application.OperationReply
@@ -51,6 +52,12 @@ class ExpenseApi(
                     val owner = requireNotNull(call.parameters["owner"]?.toLongOrNull())
                     val raw = Json.parseToJsonElement(call.receiveText()).jsonObject
                     val request = Json.decodeFromJsonElement(ExpenseRequest.serializer(), raw)
+                    if (request.action == "delete_accounts") {
+                        request.deletionScope()
+                        val fields = if (request.preview) groupPreviewFields else groupChangeFields
+                        require(raw.keys == fields)
+                        if (request.preview) require(call.request.headers["Idempotency-Key"] == null)
+                    }
                     if (request.action in reads || request.preview) {
                         OperationReply(HttpStatusCode.OK.value, read(owner, request).toString())
                     } else {
@@ -101,7 +108,7 @@ class ExpenseApi(
                 owner,
             )
         return operations.execute(operation, clock.instant(), authorize = {
-            if (request.action in setOf("create", "delete_account")) {
+            if (request.action in setOf("create", "delete_account", "delete_accounts")) {
                 repository.listActive(owner)
             } else {
                 service.find(owner, requireNotNull(request.account))
@@ -119,6 +126,36 @@ class ExpenseApi(
         return when (request.action) {
             "accounts" -> buildJsonObject { put("accounts", repository.listActive(owner).array { it.json() }) }
             "archive_list" -> archivePage(owner, request)
+            "dialog_context" ->
+                buildJsonObject {
+                    put(
+                        "accounts",
+                        repository.dialogContext(owner).array {
+                            buildJsonObject {
+                                put("name", it.name)
+                                put("categories", it.categories.array(::JsonPrimitive))
+                            }
+                        },
+                    )
+                }
+            "delete_accounts" -> {
+                val selection = repository.deletionSelection(owner, request.deletionScope())
+                buildJsonObject {
+                    put("scope", request.scope)
+                    put(
+                        "accounts",
+                        selection.accounts.array { account ->
+                            buildJsonObject {
+                                put("id", account.id)
+                                put("name", account.name)
+                                put("version", account.version)
+                                put("archived_at", account.archivedAt?.toString())
+                            }
+                        },
+                    )
+                    put("fingerprint", selection.fingerprint)
+                }
+            }
             else -> {
                 if (request.action == "create" && request.preview) {
                     repository.listActive(owner)
@@ -265,6 +302,13 @@ class ExpenseApi(
                     clock.instant(),
                 ).json()
         }
+        if (request.action == "delete_accounts") {
+            val count = repository.deleteSelection(owner, request.deletionScope(), requireNotNull(request.fingerprint))
+            return buildJsonObject {
+                put("deleted_count", count)
+                put("scope", request.scope)
+            }
+        }
         val revision = ExpenseRevision(requireNotNull(request.account), requireNotNull(request.version))
         if (request.action == "delete_account") {
             repository.delete(owner, revision)
@@ -331,7 +375,19 @@ class ExpenseApi(
     )
 
     private companion object {
-        val reads = setOf("accounts", "archive_list", "snapshot", "journal", "purchase_entry", "repayment_entry", "monthly_status")
+        val reads =
+            setOf(
+                "accounts",
+                "archive_list",
+                "snapshot",
+                "journal",
+                "purchase_entry",
+                "repayment_entry",
+                "monthly_status",
+                "dialog_context",
+            )
+        val groupPreviewFields = setOf("action", "scope", "preview")
+        val groupChangeFields = setOf("action", "scope", "fingerprint", "confirmed_at")
     }
 }
 
@@ -355,6 +411,13 @@ private fun decode(cursor: String): ExpenseCursor {
 }
 
 private fun invalid(): Nothing = throw DomainException(ErrorCode.INVALID_ARGUMENTS)
+
+private fun ExpenseRequest.deletionScope(): ExpenseDeletionScope =
+    when (scope) {
+        "all" -> ExpenseDeletionScope.ALL
+        "archive" -> ExpenseDeletionScope.ARCHIVE
+        else -> invalid()
+    }
 
 private const val MAX_CURSOR_LENGTH = 2048
 

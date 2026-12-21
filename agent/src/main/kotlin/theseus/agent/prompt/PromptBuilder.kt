@@ -10,7 +10,7 @@ import java.time.format.TextStyle
 import java.util.Locale
 
 /**
- * Системный промпт из блоков ресурсов: персона → карточка фактов → правила → контекст пользователя.
+ * Системный промпт main из краткой персоны, правил доменов и контекста пользователя.
  * Стабильные блоки — первыми (prompt caching), контекст с текущим временем — последним.
  * HTML-комментарии `<!-- … -->` — для людей, в промпт не попадают.
  */
@@ -53,7 +53,7 @@ class PromptBuilder(
         fun fromResources(texts: Texts) =
             PromptBuilder(
                 stableBlocks =
-                    listOf("persona/siri.md", "persona/siri-facts.md", "prompts/rules.md").map(Texts::resourceText),
+                    listOf("prompts/rules.md", "prompts/reminders.md", "prompts/expenses.md").map(Texts::resourceText),
                 contextTemplate = Texts.resourceText("prompts/context.md"),
                 texts = texts,
             )

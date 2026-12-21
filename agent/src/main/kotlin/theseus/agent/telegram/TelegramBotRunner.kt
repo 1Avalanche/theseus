@@ -136,14 +136,14 @@ class TelegramBotRunner(
             // Длинные административные списки делятся без parse_mode и без интерпретации текста как Markdown.
             telegramChunks(part.text).forEachIndexed { index, chunk ->
                 val sent = bot.sendTextMessage(ChatId(RawChatId(chatId)), chunk, replyMarkup = if (index == 0) keyboard else null)
-                if (operationKey?.startsWith("expense:") == true && expenses != null) {
+                if (operationKey?.let { theseus.agent.expense.expenseLinkPayload(it) } != null && expenses != null) {
                     val userId =
                         store
                             .findEvent(eventId)
                             ?.snapshot
                             ?.user
                             ?.id
-                    if (userId != null) expenses.sent(userId, chatId, sent.messageId.long, operationKey)
+                    if (userId != null) expenses.sent(userId, chatId, sent.messageId.long, operationKey, eventId)
                 } else {
                     replyLinks?.sent(eventId, chatId, sent.messageId.long, part, operationKey)
                 }

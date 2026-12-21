@@ -107,6 +107,7 @@ internal data class ReplyReference(
         when (tool) {
             "create_reminder" -> true
             "get_reminder" -> card != null
+            "list_reminders" -> isMissing
             "resolve_reference" -> items.isEmpty()
             "find_reminders" -> !isMissing
             in TARGET_CHANGES -> id == null
@@ -118,11 +119,13 @@ internal data class ReplyReference(
         question: String,
     ): Boolean = rejection(call, question) == null
 
+    @Suppress("CyclomaticComplexMethod") // Ограничения проверяются до исполнения пакета.
     fun rejection(
         call: ToolCall,
         question: String,
     ): String? {
         if (call.name == "create_reminder") return "creation_in_reply"
+        if (isMissing && call.name !in setOf("find_reminders", DialogReplies.TOOL_NAME)) return "unbound_target"
         if (call.name !in TARGET_CHANGES && (call.name != "get_reminder" || id == null)) return null
         val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull() ?: return "invalid_arguments"
         return when {
@@ -161,6 +164,22 @@ internal data class ReplyReference(
             else -> true
         }
 }
+
+/** У потерянной привязки чтение разрешено по названному фрагменту цели. */
+internal fun unboundReminderName(question: String): String? =
+    QUOTED_TITLE.find(question)?.groupValues?.get(1)
+        ?: MOVE_TITLE
+            .find(question)
+            ?.groupValues
+            ?.get(1)
+            ?.trim()
+        ?: NAMED_REMINDER
+            .matchEntire(question.trim())
+            ?.groupValues
+            ?.get(1)
+            ?.trim()
+
+private val NAMED_REMINDER = Regex("""(?iuU)(?:найди|покажи|удали|отмени|приостанови)\s+напоминание\s+(?:про\s+)?(.+)""")
 
 internal val TARGET_CHANGES = setOf("update_reminder", "delete_reminder", "snooze_reminder", "pause_reminder", "resume_reminder")
 private val SERIES_REQUEST =

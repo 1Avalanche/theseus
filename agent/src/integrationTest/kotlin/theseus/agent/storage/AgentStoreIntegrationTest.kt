@@ -2,6 +2,7 @@ package theseus.agent.storage
 
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -16,19 +17,30 @@ import org.junit.jupiter.api.TestInstance
 import org.junit.jupiter.api.assertThrows
 import org.testcontainers.junit.jupiter.Testcontainers
 import org.testcontainers.postgresql.PostgreSQLContainer
+import theseus.agent.core.CoreClient
 import theseus.agent.core.CoreUser
+import theseus.agent.dialog.ListReference
+import theseus.agent.expense.ExpenseFlow
+import theseus.agent.llm.LlmClient
+import theseus.agent.llm.LlmRequest
+import theseus.agent.llm.Role
+import theseus.agent.pipeline.MessageHandler
+import theseus.agent.pipeline.ReplyRenderer
+import theseus.agent.prompt.PromptBuilder
 import theseus.agent.system.BotReply
 import theseus.agent.system.Button
 import theseus.agent.system.EventSnapshot
 import theseus.agent.system.Incoming
 import theseus.agent.system.Outgoing
 import theseus.agent.system.OutgoingOperations
+import theseus.agent.system.ReminderReplyLinks
 import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.ZoneProposal
 import theseus.agent.system.finishWithParts
 import theseus.agent.system.replyParts
+import theseus.agent.texts.Texts
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -37,6 +49,162 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `expense screen survives restart beside reminder references and is erased with the owner`() =
+        runTest {
+            val now = clock.instant()
+            val user = CoreUser(978, 9978, "active", "Маша", "female", "UTC")
+            val event = "expense-screen-978"
+            val oldKey = """expense:{"account":17}"""
+            val endpoint =
+                SystemCore { _, _, _, _ ->
+                    RestReply(200, Json.parseToJsonElement("""{"accounts":[{"id":21,"name":"PRIVATE-SCREEN"}]}""").jsonObject)
+                }
+            store(pool()).use { journal ->
+                val flow = ExpenseFlow(endpoint, journal, clock)
+                val reply = flow.menu(user, event)
+                journal.beginEvent(EventSnapshot(Incoming(event, user.chatId), user, null))
+                val session = journal.dialogs.open(user.id, user.chatId, now)
+                journal.dialogs.references(session.id, listOf(ListReference(42)))
+                journal.dialogs.append(session.id, user.id, event, Role.ASSISTANT, reply.text, now)
+                journal.finishWithParts(event, reply)
+                flow.sent(user.id, user.chatId, 501, reply.parts.single().operationKey, event)
+                flow.sent(user.id, user.chatId, 500, oldKey, null)
+                assertFalse(requireNotNull(journal.findEvent(event)).delivered)
+                journal.delivered(event)
+            }
+            val restarted = pool()
+            store(restarted).use { journal ->
+                val session = journal.dialogs.open(user.id, user.chatId, now)
+                assertEquals(listOf(ListReference(42)), session.references)
+                assertEquals(event, session.entries.single().eventId)
+                val stored = requireNotNull(journal.findEvent(event))
+                assertTrue(stored.delivered)
+                val parts = journal.replyParts(event, requireNotNull(stored.reply))
+                assertTrue(
+                    parts
+                        .single()
+                        .operationKey
+                        .orEmpty()
+                        .startsWith("expense-v2:"),
+                )
+                val current = journal.eventOperations("expense-message:${user.chatId}:501").single().first
+                assertEquals("/expense/link/v2", current.path)
+                assertTrue(current.body.toString().contains("PRIVATE-SCREEN"))
+                assertEquals(user.id, current.userId)
+                val legacy = journal.eventOperations("expense-message:${user.chatId}:500").single().first
+                assertEquals("/expense/link", legacy.path)
+                assertEquals("17", legacy.body.getValue("account").toString())
+                restarted.connection.use { connection ->
+                    connection.prepareStatement("select row_to_json(o)::text from outgoing_operations o where user_id=?").use {
+                        it.setLong(1, user.id)
+                        it.executeQuery().use { rows ->
+                            while (rows.next()) assertFalse(rows.getString(1).contains("PRIVATE-SCREEN"))
+                        }
+                    }
+                }
+                journal.eraseUser(user.id, user.chatId, emptyList())
+                assertTrue(journal.eventOperations("expense-message:${user.chatId}:501").isEmpty())
+                val erased = requireNotNull(journal.findEvent(event))
+                assertEquals(null, erased.snapshot.user)
+                assertEquals(0L, erased.snapshot.input.chatId)
+                assertTrue(journal.replyParts(event, requireNotNull(erased.reply)).all { it.operationKey == null })
+            }
+        }
+
+    @Test fun `domain expectation and Telegram link survive restart and erase with owner`() =
+        runBlocking {
+            val user = CoreUser(979, 9979, "active", "Маша", "female", "UTC")
+            val eventId = "topic-expectation-979"
+            val messageId = 501L
+            val texts = Texts.load("texts/agent.properties")
+            val core =
+                object : CoreClient {
+                    override suspend fun findUserByChat(chatId: Long) = user.takeIf { it.chatId == chatId }
+
+                    override suspend fun listTools() = throw AssertionError("Не нужен запрос инструментов")
+
+                    override suspend fun callTool(
+                        userId: Long,
+                        name: String,
+                        arguments: JsonObject,
+                    ) = throw AssertionError("Не нужен MCP")
+
+                    override suspend fun callTool(
+                        userId: Long,
+                        name: String,
+                        arguments: JsonObject,
+                        operationId: UUID,
+                        confirmation: JsonObject?,
+                    ) = callTool(userId, name, arguments)
+                }
+            val llm =
+                object : LlmClient {
+                    override suspend fun complete(request: LlmRequest) = throw AssertionError("Не нужен запрос к модели")
+                }
+            val previews = mutableListOf<JsonObject>()
+            val endpoint =
+                SystemCore { _, _, body, operation ->
+                    check(operation == null)
+                    previews += requireNotNull(body)
+                    val response =
+                        """{"scope":"all","fingerprint":"fixture","accounts":[{"id":21,"name":"Дача"}]}"""
+                    RestReply(200, Json.parseToJsonElement(response).jsonObject)
+                }
+
+            fun handler(journal: JdbcAgentStore) =
+                MessageHandler(
+                    core,
+                    llm,
+                    PromptBuilder.fromResources(texts),
+                    ReplyRenderer(texts),
+                    texts,
+                    clock,
+                    dialogs = journal.dialogs,
+                    expenses = ExpenseFlow(endpoint, journal, clock),
+                    store = journal,
+                )
+            store(pool()).use { journal ->
+                val response = requireNotNull(handler(journal).handleReply(user.chatId, "удали все", eventId))
+                assertEquals(texts.get("reply.clarify_topic"), response.text)
+                journal.beginEvent(EventSnapshot(Incoming(eventId, user.chatId), user, null))
+                journal.finishWithParts(eventId, response)
+                val part = response.parts.single()
+                ReminderReplyLinks(journal, journal.dialogs, clock).sent(eventId, user.chatId, messageId, part.reply, part.operationKey)
+                journal.delivered(eventId)
+            }
+            val restarted = pool()
+            val linkKey = "topic-message:${user.chatId}:$messageId"
+            store(restarted).use { journal ->
+                val link = journal.eventOperations(linkKey).single().first
+                assertEquals(user.id, link.userId)
+                assertEquals(
+                    eventId,
+                    link.body
+                        .getValue("event")
+                        .toString()
+                        .trim('"'),
+                )
+                val preview = requireNotNull(handler(journal).handleReply(user.chatId, "счета", "answer-$eventId", messageId))
+                assertTrue(preview.buttons.isNotEmpty(), preview.text)
+                assertEquals("true", previews.single().getValue("preview").toString())
+                restarted.connection.use { connection ->
+                    connection.prepareStatement("select row_to_json(o)::text from outgoing_operations o where user_id=?").use {
+                        it.setLong(1, user.id)
+                        it.executeQuery().use { rows ->
+                            while (rows.next()) {
+                                assertFalse(rows.getString(1).contains("DELETE_ALL"))
+                                assertFalse(rows.getString(1).contains("topic-v1:"))
+                            }
+                        }
+                    }
+                }
+                journal.eraseUser(user.id, user.chatId, emptyList())
+                assertTrue(journal.eventOperations(linkKey).isEmpty())
+                val erased = requireNotNull(journal.findEvent(eventId))
+                assertTrue(journal.replyParts(eventId, requireNotNull(erased.reply)).all { it.operationKey == null })
+            }
+        }
+
     @Test fun `expense confirmation resumes the committed request with the same UUID after restart`() =
         runTest {
             val user = CoreUser(977, 9977, "active", "Маша", "female", "UTC")

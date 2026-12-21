@@ -15,13 +15,78 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import theseus.agent.expense.expenseDefinition
 import theseus.agent.monitoring.DependencySignal
+import theseus.agent.pipeline.ConversationMemory
+import theseus.agent.pipeline.DialogReplies
+import theseus.agent.pipeline.FakeDialogs
+import theseus.agent.pipeline.TurnTools
+import theseus.agent.pipeline.productionTools
+import theseus.agent.texts.Texts
 import java.time.Clock
 import java.time.Duration
 
 class OpenRouterClientTest {
+    @Test
+    fun `main request sends both domains with their full schemas and with summary`() =
+        runTest {
+            val captured = mutableListOf<String>()
+            val client =
+                client(
+                    body = """{"model":"m","choices":[{"message":{"role":"assistant","content":"ok"}}]}""",
+                    captured = captured,
+                )
+            val texts = Texts.load("texts/agent.properties")
+            val dialogue = DialogReplies(texts).definition
+            val reference = ConversationMemory(FakeDialogs(), texts).referenceTool
+            for (summary in listOf(false, true)) {
+                val messages =
+                    listOf(ChatMessage(Role.SYSTEM, "Сири")) +
+                        listOfNotNull(ChatMessage(Role.USER, "с".repeat(500)).takeIf { summary }) +
+                        ChatMessage(Role.USER, "аня - 3000 еда")
+                val definitions =
+                    productionTools().map(TurnTools::compact) + dialogue + reference + expenseDefinition(allowCreate = summary)
+                client.complete(LlmRequest(messages, definitions))
+                val body = Json.parseToJsonElement(captured.last()).jsonObject
+                assertEquals("2000", body.getValue("max_tokens").jsonPrimitive.content)
+                assertEquals(
+                    messages.map { it.content },
+                    body.getValue("messages").jsonArray.map {
+                        it.jsonObject
+                            .getValue("content")
+                            .jsonPrimitive.content
+                    },
+                )
+                val functions =
+                    body.getValue("tools").jsonArray.map {
+                        assertEquals(
+                            "function",
+                            it.jsonObject
+                                .getValue("type")
+                                .jsonPrimitive.content,
+                        )
+                        it.jsonObject.getValue("function").jsonObject
+                    }
+                assertEquals(definitions.map { it.name }, functions.map { it.getValue("name").jsonPrimitive.content })
+                assertEquals(definitions.map { it.parameters }, functions.map { it.getValue("parameters") })
+                val expense = functions.first { it.getValue("name").jsonPrimitive.content == "expense_intent" }
+                val action =
+                    expense
+                        .getValue("parameters")
+                        .jsonObject
+                        .getValue("properties")
+                        .jsonObject
+                        .getValue("action")
+                        .jsonObject
+                val actions = action.getValue("enum").jsonArray.map { it.jsonPrimitive.content }
+                assertTrue(actions.containsAll(listOf("purchase", "repayment", "view", "archive", "delete_account")))
+                assertEquals(summary, "create" in actions)
+            }
+        }
+
     @Test fun `provider failure reasons distinguish http malformed response and empty choices`() =
         runTest {
             for (status in listOf(

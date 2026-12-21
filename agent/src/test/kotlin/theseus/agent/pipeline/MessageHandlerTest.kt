@@ -132,7 +132,7 @@ class MessageHandlerTest {
         val results = ArrayDeque<ToolResult>()
         var delayMs = 0L
         val confirmations = mutableListOf<JsonObject>()
-        var specifications = listOf(ToolSpec("create_reminder", "Создать напоминание", JsonObject(emptyMap())))
+        var specifications = productionTools().map { ToolSpec(it.name, it.description, it.parameters) }
 
         override suspend fun findUserByChat(chatId: Long) = users[chatId]
 
@@ -329,7 +329,7 @@ class MessageHandlerTest {
                                 (1..5).map { id ->
                                     kotlinx.serialization.json.buildJsonObject {
                                         put("id", kotlinx.serialization.json.JsonPrimitive(id))
-                                        put("text", kotlinx.serialization.json.JsonPrimitive("Б".repeat(800) + id))
+                                        put("text", kotlinx.serialization.json.JsonPrimitive("Б".repeat(300) + id))
                                     }
                                 },
                             ),
@@ -614,7 +614,7 @@ class MessageHandlerTest {
                     .content!!
                     .contains("Сейчас 2026-11-02 10:15"),
             )
-            assertEquals(listOf("create_reminder", "assistant_reply"), request.tools.map { it.name })
+            assertEquals(productionTools().map { it.name } + "assistant_reply", request.tools.map { it.name })
         }
 
     @Test

@@ -25,6 +25,36 @@ internal class TurnTrace(
         stage = value
     }
 
+    fun context(
+        target: ReplyTarget,
+        recentExpense: Boolean,
+    ) {
+        val source =
+            when (target) {
+                ReplyTarget.NoReply -> if (recentExpense) "recent_expense" else "message"
+                is ReplyTarget.ExpenseReply -> "expense_reply"
+                is ReplyTarget.ReminderReply -> "reminder_reply"
+                is ReplyTarget.TopicReply -> "topic_reply"
+                is ReplyTarget.UnknownReply -> "unknown_reply"
+                is ReplyTarget.Unavailable -> "unavailable"
+            }
+        emit("Диалог: trace_id=$id, stage=context, source=$source")
+    }
+
+    fun toolSet(
+        expenses: Boolean,
+        reminders: Boolean,
+    ) {
+        val set =
+            when {
+                expenses && reminders -> "combined"
+                expenses -> "expense"
+                reminders -> "reminder"
+                else -> "dialogue"
+            }
+        emit("Диалог: trace_id=$id, stage=context_tools, set=$set")
+    }
+
     fun model(role: String) {
         stage = "llm"
         emit("Диалог: trace_id=$id, stage=$stage, role=${if (role == "summary") "summary" else "main"}")
@@ -33,9 +63,11 @@ internal class TurnTrace(
     fun selected(
         call: ToolCall,
         topic: String?,
+        expenseAction: String? = null,
     ) {
         executing(call)
-        emit("Диалог: trace_id=$id, stage=$stage, tool=$tool, topic=${topic ?: "none"}")
+        val action = expenseAction?.let { ", action=$it" }.orEmpty()
+        emit("Диалог: trace_id=$id, stage=$stage, tool=$tool, topic=${topic ?: "none"}$action")
     }
 
     fun executing(call: ToolCall) {
@@ -99,6 +131,7 @@ internal class TurnTrace(
                 "snooze_reminder",
                 "pause_reminder",
                 "resume_reminder",
+                "expense_intent",
             )
     }
 }

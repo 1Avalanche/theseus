@@ -77,7 +77,7 @@ internal class FakeDialogs : DialogStore {
     ) {
         if (events.add("$eventId:$role")) {
             session =
-                session.copy(entries = session.entries + DialogEntry((session.entries.size + 1).toLong(), role, content))
+                session.copy(entries = session.entries + DialogEntry((session.entries.size + 1).toLong(), role, content, eventId))
         }
     }
 
@@ -199,40 +199,41 @@ class ConversationMemoryTest {
         }
 
     @Test fun `full production prompt and all tools leave room for current user and summary`() {
-        val relative = Path.of("../core/src/main/resources/mcp")
-        val resources = if (Files.exists(relative)) relative else Path.of("core/src/main/resources/mcp")
-        val names =
-            listOf(
-                "create_reminder",
-                "list_reminders",
-                "find_reminders",
-                "get_reminder",
-                "update_reminder",
-                "delete_reminder",
-                "snooze_reminder",
-                "pause_reminder",
-                "resume_reminder",
-            )
         val tools =
-            names.map { name ->
-                ToolDefinition(
-                    name,
-                    Files.readString(resources.resolve("$name.md")),
-                    Json.parseToJsonElement(Files.readString(resources.resolve("$name.schema.json"))).jsonObject,
-                )
-            } +
-                DialogReplies(texts).definition +
-                ConversationMemory(FakeDialogs(), texts).referenceTool +
-                theseus.agent.expense.expenseRouteDefinition()
-        val user = CoreUser(1, 1, "active", "Анна", "female", "Europe/Moscow")
-        val messages =
-            listOf(
-                ChatMessage(Role.SYSTEM, PromptBuilder.fromResources(texts).system(user, Instant.parse("2026-11-15T09:00:00Z"))),
-                ChatMessage(Role.USER, "s".repeat(1000)),
-                ChatMessage(Role.USER, "Напомни через 5 минут выключить духовку"),
+            productionTools().map(TurnTools::compact) +
+                DialogReplies(texts).definition + ConversationMemory(FakeDialogs(), texts).referenceTool
+        val user = CoreUser(1, 1, "active", "Тест", "unspecified", "Asia/Yekaterinburg")
+        val system = ChatMessage(Role.SYSTEM, PromptBuilder.fromResources(texts).system(user, Instant.parse("2026-12-20T09:48:00Z")))
+        val question = ChatMessage(Role.USER, "покажи все счета")
+        val summary = ChatMessage(Role.USER, "s".repeat(1000))
+        val categories =
+            ChatMessage(
+                Role.USER,
+                """{"last_view":"accounts","active_accounts":[{"name":"Дача","categories":["Еда","Транспорт"]}]}""",
             )
-        assertTrue(ContextBudget.fits(LlmRequest(messages, tools)), "Ресурсы исчерпали бюджет до пользовательского запроса")
-        val expenseTools = listOf(theseus.agent.expense.expenseDefinition(), DialogReplies(texts).definition)
-        assertTrue(ContextBudget.fits(LlmRequest(messages, expenseTools)), "Схема общих расходов исчерпала бюджет")
+        for (create in listOf(false, true)) {
+            val definitions = tools + theseus.agent.expense.expenseDefinition(create)
+            val base = LlmRequest(listOf(system, question), definitions)
+            val withSummary = base.copy(messages = listOf(system, summary, question))
+            val withHistory =
+                base.copy(
+                    messages =
+                        listOf(
+                            system,
+                            summary,
+                            ChatMessage(Role.USER, "Мои счета"),
+                            ChatMessage(Role.ASSISTANT, "Общие расходы"),
+                            categories,
+                            question,
+                        ),
+                )
+            assertTrue(ContextBudget.fits(base, 13000))
+            assertTrue(ContextBudget.fits(withHistory))
+            println(
+                "Бюджет main, create=$create: ${ContextBudget.estimate(
+                    base,
+                )}, ${ContextBudget.estimate(withSummary)}, ${ContextBudget.estimate(withHistory)}",
+            )
+        }
     }
 }

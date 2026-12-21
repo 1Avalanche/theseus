@@ -23,6 +23,43 @@ internal object ReminderRequests {
     private val relativeDates = mapOf("завтра" to 1, "tomorrow" to 1, "послезавтра" to 2)
     private val negatedDay = Regex("""(?iU)\bне\s*$""")
 
+    private val reminderVerb = Regex("""(?iuU)\b(?:напомни(?:ть|те)?|напоминай(?:те)?|разбуди(?:те)?)\b""")
+    private val reminderNoun = Regex("""(?iuU)\bнапоминани[а-я]+\b""")
+    private val agendaQuestion =
+        Regex("""(?iuU)\b(?:что(?:\s+(?:у\s+меня|запланировано))?|какие\s+планы|есть\s+что-нибудь)\s+(?:на|в)\s+""")
+    private val schedule =
+        Regex(
+            """(?iuU)\b(?:сегодня|завтра|послезавтра|через|кажд\p{L}+|ежедневно|еженедельно|""" +
+                """будням|выходн\p{L}+|недел\p{L}+|полдень|полночь|понедельник\p{L}*|вторник\p{L}*|среду|средам|четверг\p{L}*|""" +
+                """пятниц\p{L}+|суббот\p{L}+|воскресень\p{L}+|\d{1,2}:\d{2}|в\s+\d{1,2}\b)""",
+        )
+    private val createVerb = Regex("""(?iuU)\b(?:создай|поставь|добавь|запланируй)\b""")
+    private val timeAnswer = Regex("""(?iuU)\s*(?:в\s+)?(?:\d{1,2}(?::\d{2})?|утром|дн[её]м|вечером)[.!]?\s*""")
+    private val changeVerb =
+        Regex(
+            """(?iuU)\b(?:удали|сотри|измени|переименуй|перенеси|отложи|передвинь|сдвинь|отмени|приостанови|""" +
+                """возобнови|пропусти|верни|не\s+напоминай|на\s+паузу|напомни\s+ещ[её]\s+раз)\b""",
+        )
+
+    fun isCommand(text: String): Boolean = reminderVerb.containsMatchIn(text)
+
+    fun isTopic(text: String): Boolean = reminderNoun.containsMatchIn(text) || isAgendaQuestion(text)
+
+    private fun isAgendaQuestion(text: String): Boolean =
+        agendaQuestion.find(text)?.let { schedule.containsMatchIn(text.substring(it.range.last + 1)) } == true
+
+    fun requestsCreation(text: String): Boolean =
+        isCommand(text) ||
+            createVerb.containsMatchIn(text) &&
+            reminderNoun.containsMatchIn(text) ||
+            !isAgendaQuestion(text) &&
+            '?' !in text &&
+            schedule.containsMatchIn(text)
+
+    fun isTimeAnswer(text: String): Boolean = timeAnswer.matches(text)
+
+    fun requestsChange(text: String): Boolean = changeVerb.containsMatchIn(text)
+
     fun create(text: String): ToolCall? {
         val match = create.matchEntire(text) ?: return null
         val title = match.groupValues[1].trim()
