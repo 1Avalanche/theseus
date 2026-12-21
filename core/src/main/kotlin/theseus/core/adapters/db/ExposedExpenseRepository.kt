@@ -83,14 +83,21 @@ class ExposedExpenseRepository(
     override suspend fun dialogContext(ownerId: Long): List<ExpenseDialogAccount> =
         withOwner(ownerId) {
             query(
-                """select a.id,a.name,c.name as category
-                   from expense_accounts a left join expense_categories c
-                   on (c.user_id,c.account_id)=(a.user_id,a.id)
-                   where a.user_id=? and a.archived_at is null order by a.id,c.id""",
-            ) {
-                getLong("id") to (getString("name") to getString("category"))
-            }.groupBy({ it.first }, { it.second }).values.map { rows ->
-                ExpenseDialogAccount(rows.first().first, rows.mapNotNull { it.second })
+                "select * from expense_accounts where user_id=? and archived_at is null order by id",
+                read = ResultSet::expenseAccount,
+            ).map { account ->
+                val members = participants(account.id)
+                val categories =
+                    query(
+                        "select name from expense_categories where user_id=? and account_id=? order by id",
+                        account.id,
+                    ) { getString("name") }
+                ExpenseDialogAccount(
+                    account.name,
+                    categories,
+                    members.filter { it.active }.map { it.name },
+                    members.find { it.id == account.ownerParticipantId }?.name,
+                )
             }
         }
 
@@ -116,16 +123,28 @@ class ExposedExpenseRepository(
             }
         }
 
-    override suspend fun addParticipant(
+    override suspend fun addParticipants(
         ownerId: Long,
         revision: ExpenseRevision,
-        name: String,
-    ): ExpenseParticipant =
+        names: List<String>,
+        ownerPosition: Int?,
+    ): List<ExpenseParticipant> =
         withAccount(ownerId, revision) { account ->
-            validate(name.isNotBlank())
+            validate(names.isNotEmpty() && names.none { it.isBlank() })
+            validate(ownerPosition == null || (ownerPosition in names.indices && account.ownerParticipantId == null))
             val nextPosition = (participants(account.id).lastOrNull()?.position ?: -1) + 1
-            ensureRoom(nextPosition < MAX_EXPENSE_PARTICIPANTS, MAX_EXPENSE_PARTICIPANTS)
-            insertParticipant(account.id, name, nextPosition).also { saveMembersChanged(account) }
+            ensureRoom(names.size <= MAX_EXPENSE_PARTICIPANTS - nextPosition, MAX_EXPENSE_PARTICIPANTS)
+            val added = names.mapIndexed { index, name -> insertParticipant(account.id, name, nextPosition + index) }
+            if (ownerPosition != null) {
+                update(
+                    "update expense_accounts set owner_participant_id=? where user_id=? and id=?",
+                    added[ownerPosition].id,
+                    ownerId,
+                    account.id,
+                )
+            }
+            saveMembersChanged(account)
+            added
         }
 
     override suspend fun setParticipantActive(

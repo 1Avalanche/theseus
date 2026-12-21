@@ -89,7 +89,7 @@ class ConversationMemory(
         session: DialogSession,
         complete: suspend (LlmRequest) -> String?,
     ): List<ChatMessage> {
-        val recent = session.entries.takeLast(HISTORY_LIMIT - 1).dropWhile { it.role != Role.USER }
+        val recent = session.entries.takeLast(DialogSession.RECENT_MESSAGES)
         val old = session.entries.takeWhile { it.id < (recent.firstOrNull()?.id ?: Long.MAX_VALUE) }
         var summary = session.summary
         if (old.isNotEmpty()) {
@@ -114,11 +114,10 @@ class ConversationMemory(
         }
         // Саммари — данные пользователя, не дополнительные system-инструкции.
         return listOfNotNull(summary?.let { ChatMessage(Role.USER, ContextBudget.take(it, SUMMARY_LIMIT)) }) +
-            recent.map { it.message() }
+            (session.priorText + recent.map { it.message() }).takeLast(DialogSession.RECENT_MESSAGES)
     }
 
     companion object {
-        const val HISTORY_LIMIT = 20
         const val SUMMARY_LIMIT = 1000
         private const val SUMMARY_INPUT_LIMIT = 15000 // Ещё 1000 — резерв динамического профиля.
     }

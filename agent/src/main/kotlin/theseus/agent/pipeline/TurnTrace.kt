@@ -55,9 +55,12 @@ internal class TurnTrace(
         emit("Диалог: trace_id=$id, stage=context_tools, set=$set")
     }
 
-    fun model(role: String) {
+    fun model(
+        role: String,
+        messages: Int,
+    ) {
         stage = "llm"
-        emit("Диалог: trace_id=$id, stage=$stage, role=${if (role == "summary") "summary" else "main"}")
+        emit("Диалог: trace_id=$id, stage=$stage, role=${if (role == "summary") "summary" else "main"}, messages=$messages")
     }
 
     fun selected(

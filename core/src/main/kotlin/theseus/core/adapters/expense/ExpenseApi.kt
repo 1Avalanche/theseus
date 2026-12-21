@@ -134,6 +134,8 @@ class ExpenseApi(
                             buildJsonObject {
                                 put("name", it.name)
                                 put("categories", it.categories.array(::JsonPrimitive))
+                                put("people", it.people.array(::JsonPrimitive))
+                                put("owner", it.owner)
                             }
                         },
                     )
@@ -322,7 +324,13 @@ class ExpenseApi(
             "edit_repayment" -> repository.editRepayment(owner, revision, entry(), requireNotNull(request.repayment).draft())
             "void_purchase" -> repository.editPurchase(owner, revision, entry(), null)
             "void_repayment" -> repository.editRepayment(owner, revision, entry(), null)
-            "add_person" -> repository.addParticipant(owner, revision, requireNotNull(request.name))
+            "add_person" ->
+                repository.addParticipants(
+                    owner,
+                    revision,
+                    request.names.ifEmpty { listOf(requireNotNull(request.name)) },
+                    request.ownerPosition,
+                )
             "rename_person" -> repository.nameParticipant(owner, revision, entry(), requireNotNull(request.name))
             "leave_person", "return_person" -> repository.setParticipantActive(owner, revision, entry(), request.action == "return_person")
             "category" -> repository.addCategory(owner, revision, requireNotNull(request.name))

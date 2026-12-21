@@ -24,6 +24,7 @@ import theseus.agent.expense.ExpenseFlow
 import theseus.agent.expense.ExpenseLink
 import theseus.agent.expense.ExpenseRequest
 import theseus.agent.expense.ExpenseRequests
+import theseus.agent.expense.awaitsName
 import theseus.agent.llm.ChatMessage
 import theseus.agent.llm.LlmClient
 import theseus.agent.llm.LlmRequest
@@ -269,10 +270,12 @@ class MessageHandler(
         if (topic == DialogTopic.REMINDER) {
             return if (expenseLink != null) BotReply(texts.get("reply.reply_conflict")) else null
         }
+        if (NEW_ACCOUNT.matches(text)) return flow.askName(now)
         val continuation = expenseLink ?: turn.recentExpense
         return flow.continueDeleteScope(user, eventId, text, continuation)
             ?: flow.continueChoice(user, eventId, text, continuation)
             ?: flow.continueSplit(user, eventId, text, continuation)
+            ?: flow.continueDraft(user, eventId, text, continuation)
     }
 
     private suspend fun expenseCommand(
@@ -429,7 +432,7 @@ class MessageHandler(
             }
         budget.trace.mark("context_budget")
         budget.request(contextual, minOf(MAX_INPUT_TOKENS, modelContextTokens - contextual.maxOutputTokens))
-        budget.trace.model(request.role)
+        budget.trace.model(request.role, contextual.messages.size)
         val response =
             try {
                 llm.complete(contextual)
@@ -467,7 +470,9 @@ class MessageHandler(
         rejectMixedCalls(calls, toolContext, question, budget)?.let { return it }
         return when {
             calls.singleOrNull()?.let(dialogue::approvedTopic) in TOPIC_CLARIFICATIONS -> clarification(toolContext)
-            reference == null && expenses?.intentTool?.rejectsCreate(calls, question) == true && !toolContext.expenseCreateRetried -> {
+            reference == null &&
+                expenses?.intentTool?.rejectsCreate(calls, question, toolContext.naming(clock.instant())) == true &&
+                !toolContext.expenseCreateRetried -> {
                 toolContext.expenseCreateRetried = true
                 addExpenseContext(messages, texts.get("context.expense_create_retry"))
                 null
@@ -525,12 +530,22 @@ class MessageHandler(
         val reminderCalls = names.any { it in TurnTools.reminderNames || it == "resolve_reference" }
         val invalidDialogue = calls.size > 1 && calls.count { it.name == DialogReplies.TOOL_NAME } != topics.size
         val mixed = TurnTools.isMixed(names) || (reminderCalls && topics.any { it in TOPIC_CLARIFICATIONS })
-        val conflict = hasTopicConflict(context, reminderCalls, EXPENSE_TOOL in names, topics)
+        val groundedExpense = groundedExpense(calls, context, question)
+        val conflict = !groundedExpense && hasTopicConflict(context, reminderCalls, EXPENSE_TOOL in names, topics)
         val ungrounded = expenses != null && ungroundedChange(calls, context, question)
         val invalidPackage = invalidDialogue || mixed
         if (!invalidPackage && !conflict && !ungrounded) return null
-        budget.trace.stopped("mixed_domains")
+        budget.trace.stopped(if (ungrounded) "ungrounded_change" else "mixed_domains")
         return clarification(context)
+    }
+
+    private fun groundedExpense(
+        calls: List<ToolCall>,
+        context: ToolContext,
+        question: String,
+    ): Boolean {
+        val call = calls.singleOrNull() ?: return false
+        return context.topics.current == null && call.name == EXPENSE_TOOL && expenses?.intentTool?.groundedPreview(call, question) == true
     }
 
     private fun hasTopicConflict(
@@ -565,7 +580,10 @@ class MessageHandler(
             when (call.name) {
                 "create_reminder" -> topics.continuation == null && !reminderCreation
                 in TARGET_CHANGES -> !reminderChange
-                EXPENSE_TOOL -> !expenseChange && expenses?.intentTool?.approvedAction(call) !in EXPENSE_UNRESTRICTED
+                EXPENSE_TOOL ->
+                    !expenseChange &&
+                        expenses?.intentTool?.approvedAction(call) !in EXPENSE_UNRESTRICTED &&
+                        expenses?.intentTool?.groundedPreview(call, question) != true
                 else -> false
             }
         }
@@ -594,7 +612,7 @@ class MessageHandler(
         val definitions =
             TurnTools.definitions(
                 tools(),
-                expenses?.intentTool?.definition(question),
+                expenses?.intentTool?.definition(question, toolContext.naming(clock.instant())),
                 reference,
                 expenseReply,
                 toolContext.reminderRound,
@@ -603,7 +621,7 @@ class MessageHandler(
             definitions.any { it.name == EXPENSE_TOOL },
             definitions.any { it.name in TurnTools.reminderNames },
         )
-        if (reference == null && !toolContext.reminderRound && toolContext.topics.preferred != DialogTopic.REMINDER) {
+        if (reference == null && !toolContext.reminderRound && toolContext.topics.current != DialogTopic.REMINDER) {
             expenses?.let { addCategoryContext(it, user, messages, toolContext, definitions) }
         }
         fitHistory(messages, definitions)
@@ -619,7 +637,15 @@ class MessageHandler(
                     else -> "reply.clarify_topic"
                 },
             ),
-        ).let { reply -> if (context.topics.preferred == DialogTopic.EXPENSE) expenses?.rememberClarification(reply) ?: reply else reply }
+        ).let { reply ->
+            if (context.topics.preferred ==
+                DialogTopic.EXPENSE
+            ) {
+                expenses?.rememberClarification(reply, context.expenseLink ?: context.recentExpense) ?: reply
+            } else {
+                reply
+            }
+        }
 
     private suspend fun showReplyView(
         user: CoreUser,
@@ -1006,6 +1032,9 @@ class MessageHandler(
         val rawResults = mutableMapOf<String, String>()
         var view: Pair<String, ToolResult>? = reference?.card
         var reminderRound = false
+
+        fun naming(now: Instant) = (expenseLink ?: recentExpense).awaitsName(now)
+
         var expenseCreateRetried = false
         var expenseCategoriesLoaded = false
         var userWithoutCategories: ChatMessage? = null
@@ -1029,7 +1058,7 @@ class MessageHandler(
     ) {
         if (context.expenseCategoriesLoaded) return
         context.expenseCategoriesLoaded = true
-        val categories = flow.categoryContext(user, context.expenseLink)?.takeIf { it.isNotEmpty() } ?: return
+        val categories = flow.categoryContext(user, context.expenseLink ?: context.recentExpense)?.takeIf { it.isNotEmpty() } ?: return
         val index = messages.lastIndex
         val current = messages[index]
         val limit = minOf(MAX_INPUT_TOKENS, modelContextTokens - OUTPUT_TOKENS)
@@ -1052,6 +1081,7 @@ class MessageHandler(
 
     companion object {
         private val DELETE_ALL_REMINDERS = ToolCall("direct", "delete_reminder", """{"scope":"all"}""")
+        private val NEW_ACCOUNT = Regex("""(?iuU)\s*(создай|заведи|открой)\s+(новый\s+)?сч[её]т[.!]?\s*""")
         private val CHANGE_REQUEST = Regex("(?iu)^\\s*(перенеси|отложи|измени|передвинь|напомни ещё раз|лучше)")
         private val LINKED_CLARIFICATIONS = setOf("missing_time", "invalid_time", "invalid_date", "time_in_past")
         private val TOPIC_CLARIFICATIONS = setOf("clarify", "clarify_expense", "clarify_topic")

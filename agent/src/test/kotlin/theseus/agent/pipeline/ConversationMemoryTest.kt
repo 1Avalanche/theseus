@@ -173,10 +173,23 @@ class ConversationMemoryTest {
                     assertTrue(request.tools.isEmpty())
                     "Саммари".repeat(500)
                 }
-            assertEquals(12L, store.summarizedUntil)
+            assertEquals(11L, store.summarizedUntil)
+            assertEquals("Сообщение 12", history[1].content)
             assertTrue(ContextBudget.size(history.first().content!!) <= 1000)
             assertEquals("Сообщение 30", history.last().content)
-            assertEquals(19, history.size)
+            assertEquals(20, history.size)
+        }
+
+    @Test fun `a cold start includes the last assistant reply and expands on the next turn`() =
+        runTest {
+            val store = FakeDialogs()
+            val memory = ConversationMemory(store, texts)
+            val previous = (1..19).map { ChatMessage(if (it % 2 == 0) Role.USER else Role.ASSISTANT, "текст $it") }
+            val cold = store.session.copy(priorText = previous.takeLast(9))
+            assertEquals(previous.takeLast(9), memory.history(cold) { error("Старая сессия не суммируется") })
+            val current = listOf(DialogEntry(20, Role.USER, "привет"), DialogEntry(21, Role.ASSISTANT, "Привет!"))
+            val warm = store.session.copy(priorText = previous.takeLast(17), entries = current)
+            assertEquals(previous.takeLast(17) + current.map { it.message() }, memory.history(warm) { error("Не нужно саммари") })
         }
 
     @Test fun `number resolves exact repeated occurrence and replacing list clears old numbers`() =
