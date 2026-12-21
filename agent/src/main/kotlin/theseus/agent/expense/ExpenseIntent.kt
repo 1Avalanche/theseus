@@ -31,7 +31,42 @@ internal class ExpenseIntentTool {
                 .getValue("enum") as JsonArray
         ).toSet()
 
-    fun definition(text: String) = if (explicitCreate.containsMatchIn(text)) full else existing
+    fun definition(
+        text: String,
+        naming: Boolean = false,
+    ) = if (naming || explicitCreate.containsMatchIn(text)) full else existing
+
+    /** Допускаем предпросмотр по фактам из текущей реплики, даже если тема не распознана шаблоном. */
+    fun groundedPreview(
+        call: ToolCall,
+        text: String,
+    ): Boolean {
+        val intent = runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson) }.getOrNull() ?: return false
+        val words = text.normalizedExpenseName().split(Regex("""[^\p{L}\d]+""")).filter { it.isNotBlank() }
+        val amounts =
+            Regex("""\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?""")
+                .findAll(text)
+                .mapNotNull {
+                    runCatching { expenseKopecks(it.value, null) }.getOrNull()
+                }.toMutableList()
+        return when (intent.action) {
+            "add_person" -> {
+                val names = intent.names.ifEmpty { listOfNotNull(intent.name ?: intent.person) }
+                names.isNotEmpty() &&
+                    names.all { name ->
+                        val normalized = (name.markedOwner() ?: name).normalizedExpenseName()
+                        normalized in words || (normalized.contains(' ') && text.contains(normalized, ignoreCase = true))
+                    }
+            }
+            "purchase" ->
+                intent.purchases.isNotEmpty() &&
+                    intent.purchases.all { item ->
+                        item.amount?.let { runCatching { expenseKopecks(it, null) }.getOrNull() }?.let(amounts::remove) == true
+                    }
+            "repayment" -> intent.repayment?.amount?.let { runCatching { expenseKopecks(it, null) }.getOrNull() } in amounts
+            else -> false
+        }
+    }
 
     fun approvedAction(call: ToolCall): String? =
         runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson).action }
@@ -41,10 +76,15 @@ internal class ExpenseIntentTool {
     fun rejectsCreate(
         calls: List<ToolCall>,
         text: String,
+        naming: Boolean = false,
     ): Boolean {
         val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL } ?: return false
         if (explicitCreate.containsMatchIn(text)) return false
-        return approvedAction(call) == "create"
+        if (approvedAction(call) != "create") return false
+        if (!naming) return true
+        val draft = expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson)
+        val name = draft.name ?: draft.account
+        return name.isNullOrBlank() || !text.contains(name, ignoreCase = true)
     }
 
     private companion object {
@@ -127,7 +167,9 @@ internal data class ExpenseLink(
     val choices: List<AccountChoice> = emptyList(),
     val view: String? = null,
     val expected: String? = null,
-)
+) {
+    fun isFresh(now: Instant): Boolean = source?.let { Instant.parse(it).plus(java.time.Duration.ofHours(1)).isAfter(now) } == true
+}
 
 @Serializable
 internal data class AccountChoice(
@@ -188,6 +230,8 @@ internal class ExpenseAccessRevoked : IllegalStateException()
 
 internal fun clarify(key: String): Nothing = throw ExpenseClarification(key)
 
+internal fun ExpenseLink?.awaitsName(now: Instant): Boolean = this?.expected == "account_name" && draft?.action == "create" && isFresh(now)
+
 internal fun ExpenseLink.context(
     texts: Texts,
     quoted: Boolean,
@@ -239,10 +283,11 @@ internal class ExpensePeople(
 
     fun id(name: String): Long {
         val normalized = name.normalizedExpenseName()
-        if (normalized in self) return snapshot.obj("account").number("owner_participant") ?: throw ExpenseClarification("owner")
+        if (name.isSelf()) return ownerId() ?: clarify("owner")
         val candidates =
             rows.filter {
                 it.string("name")?.normalizedExpenseName() == normalized ||
+                    it.string("name")?.markedOwner()?.normalizedExpenseName() == normalized ||
                     label(it).normalizedExpenseName() == normalized
             }
         return candidates.singleOrNull()?.number("id") ?: throw ExpenseClarification("person")
@@ -259,9 +304,9 @@ internal class ExpensePeople(
         return if (duplicates.size == 1) name else "$name #${index + 1}"
     }
 
-    private companion object {
-        val self = setOf("я", "меня", "мне", "мной", "мною")
-    }
+    fun ownerId(): Long? =
+        snapshot.obj("account").number("owner_participant")
+            ?: rows.singleOrNull { it.string("name")?.markedOwner() != null }?.number("id")
 }
 
 internal class ExpenseDrafts(

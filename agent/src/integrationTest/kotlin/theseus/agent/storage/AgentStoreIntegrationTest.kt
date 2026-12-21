@@ -416,6 +416,30 @@ class AgentStoreIntegrationTest {
             }
         }
 
+    @Test fun `four hours keeps full history and a longer pause only carries nine texts then expands again`() =
+        runTest {
+            store(pool()).use { journal ->
+                val dialogs = journal.dialogs
+                val now = clock.instant()
+                val session = dialogs.open(953, 9953, now)
+                repeat(24) {
+                    val role = if (it % 2 == 0) theseus.agent.llm.Role.USER else theseus.agent.llm.Role.ASSISTANT
+                    dialogs.append(session.id, 953, "gap-$it", role, "text-$it", now)
+                }
+                val boundary = now.plusSeconds(14400)
+                dialogs.cleanup(boundary)
+                assertEquals(session.id, dialogs.open(953, 9953, boundary).id)
+                val later = boundary.plusSeconds(14401)
+                dialogs.cleanup(later)
+                val resumed = dialogs.open(953, 9953, later)
+                assertTrue(resumed.entries.isEmpty())
+                assertEquals((15..23).map { "text-$it" }, resumed.priorText.map { it.content })
+                dialogs.append(resumed.id, 953, "gap-24", theseus.agent.llm.Role.USER, "text-24", later)
+                val warm = dialogs.open(953, 9953, later.plusSeconds(1))
+                assertEquals((6..23).map { "text-$it" }, warm.priorText.map { it.content })
+            }
+        }
+
     @Test fun `history summary and reference survive restart expire independently and erase with user`() =
         runTest {
             val now = clock.instant()
@@ -451,7 +475,7 @@ class AgentStoreIntegrationTest {
                         }
                     }
                 }
-                val next = dialogs.open(951, 9951, now.plusSeconds(4 * 3600 + 2))
+                val next = dialogs.open(951, 9951, now.plusSeconds(4 * 3600 + 3))
                 assertTrue(next.id != sessionId)
                 assertEquals(null, next.summary)
                 assertTrue(next.references.isEmpty())

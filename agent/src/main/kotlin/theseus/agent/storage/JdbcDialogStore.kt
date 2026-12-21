@@ -15,6 +15,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 
 /** История живёт отдельно от бессрочного журнала операций и удаляется по собственному сроку. */
+@Suppress("TooManyFunctions") // Порт истории и чтение зашифрованных записей текущей и прошлых сессий.
 class JdbcDialogStore(
     private val pool: HikariDataSource,
     private val cipher: JournalCipher,
@@ -119,7 +120,7 @@ class JdbcDialogStore(
             connection
                 .prepareStatement(
                     """update dialog_sessions set closed_at=last_activity_at+interval '4 hours'
-                        where user_id=? and closed_at is null and last_activity_at<=?""",
+                        where user_id=? and closed_at is null and last_activity_at<?""",
                 ).use {
                     it.setLong(1, userId)
                     it.setObject(2, now.minusSeconds(4 * 3600).atOffset(ZoneOffset.UTC))
@@ -156,10 +157,41 @@ class JdbcDialogStore(
                                 }.orEmpty()
                         }
                     val entries = entries(connection, userId, id, until)
-                    DialogSession(id, summary, entries, refs)
+                    val limit = if (entries.isEmpty() && until == 0L) DialogSession.AFTER_PAUSE else DialogSession.RECENT_MESSAGES
+                    val prior =
+                        if (until == 0L && entries.size < limit) {
+                            priorEntries(connection, userId, chatId, id, now, limit - entries.size)
+                        } else {
+                            emptyList()
+                        }
+                    DialogSession(id, summary, entries, refs, prior.map { it.message() })
                 }
             }
         }
+
+    private fun priorEntries(
+        connection: java.sql.Connection,
+        userId: Long,
+        chatId: Long,
+        id: Long,
+        now: Instant,
+        limit: Int,
+    ): List<DialogEntry> =
+        connection
+            .prepareStatement(
+                """select m.id,m.role,m.content,m.event_id from dialog_messages m
+               join dialog_sessions s on s.id=m.session_id and s.user_id=m.user_id
+               where m.user_id=? and s.chat_id=? and s.id<? and s.closed_at is not null
+               and m.created_at>=? and m.role in ('USER','ASSISTANT')
+               order by m.id desc limit ?""",
+            ).use { query ->
+                query.setLong(1, userId)
+                query.setLong(2, chatId)
+                query.setLong(3, id)
+                query.setObject(4, now.minusSeconds(30 * 86400).atOffset(ZoneOffset.UTC))
+                query.setInt(5, limit)
+                readEntries(query, userId).reversed()
+            }
 
     private fun entries(
         connection: java.sql.Connection,
@@ -173,23 +205,29 @@ class JdbcDialogStore(
             ).use { query ->
                 query.setLong(1, id)
                 query.setLong(2, until)
-                query.executeQuery().use { rows ->
-                    buildList {
-                        while (rows.next()) {
-                            val role = rows.getString(2)
-                            val knownRole = listOf(Role.USER, Role.ASSISTANT).firstOrNull { it.name == role } ?: continue
-                            add(
-                                DialogEntry(
-                                    rows.getLong(1),
-                                    knownRole,
-                                    cipher.decrypt("dialog:$userId:${rows.getString(4)}:$role", rows.getString(3)),
-                                    rows.getString(4),
-                                ),
-                            )
-                        }
-                    }
+                readEntries(query, userId)
+            }
+
+    private fun readEntries(
+        query: java.sql.PreparedStatement,
+        userId: Long,
+    ): List<DialogEntry> =
+        query.executeQuery().use { rows ->
+            buildList {
+                while (rows.next()) {
+                    val role = rows.getString(2)
+                    val knownRole = listOf(Role.USER, Role.ASSISTANT).firstOrNull { it.name == role } ?: continue
+                    add(
+                        DialogEntry(
+                            rows.getLong(1),
+                            knownRole,
+                            cipher.decrypt("dialog:$userId:${rows.getString(4)}:$role", rows.getString(3)),
+                            rows.getString(4),
+                        ),
+                    )
                 }
             }
+        }
 
     override suspend fun append(
         sessionId: Long,
@@ -285,7 +323,7 @@ class JdbcDialogStore(
             connection
                 .prepareStatement(
                     """update dialog_sessions set closed_at=last_activity_at+interval '4 hours'
-                        where closed_at is null and last_activity_at<=?""",
+                        where closed_at is null and last_activity_at<?""",
                 ).use {
                     it.setObject(1, now.minusSeconds(4 * 3600).atOffset(ZoneOffset.UTC))
                     it.executeUpdate()

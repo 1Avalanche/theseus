@@ -33,7 +33,14 @@ data class DialogSession(
     val summary: String?,
     val entries: List<DialogEntry>,
     val references: List<ListReference>,
-)
+    /** Только текст предыдущих сессий, без переноса ожиданий, номеров и прав на действие. */
+    val priorText: List<ChatMessage> = emptyList(),
+) {
+    companion object {
+        const val RECENT_MESSAGES = 19
+        const val AFTER_PAUSE = 9
+    }
+}
 
 /** Память одной сессии. Вызывается под общей блокировкой chatId, события пишутся идемпотентно. */
 interface DialogStore {

@@ -56,7 +56,7 @@ class ExpenseFlow(
         val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL }
         return when {
             call == null -> BotReply(render.text("details"))
-            intentTool.rejectsCreate(calls, text) -> BotReply(render.text("create_clarify"))
+            intentTool.rejectsCreate(calls, text, (link ?: recent).awaitsName(clock.instant())) -> BotReply(render.text("create_clarify"))
             else -> intent(user, key, call.argumentsJson, link, now, recent = recent)
         }
     }
@@ -121,8 +121,62 @@ class ExpenseFlow(
         event: String,
     ): ExpenseLink? = store.expenseContext(user, event)
 
-    internal fun rememberClarification(reply: BotReply): BotReply =
-        cards.linked(reply, ExpenseLink(view = "choice", expected = "expense_target"))
+    internal fun rememberClarification(
+        reply: BotReply,
+        link: ExpenseLink?,
+    ): BotReply {
+        val pending = link?.takeIf { it.view == "draft" && it.draft != null && it.isFresh(clock.instant()) }
+        return cards.linked(reply, pending ?: ExpenseLink(view = "choice", expected = "expense_target"))
+    }
+
+    internal suspend fun continueDraft(
+        user: CoreUser,
+        event: String,
+        text: String,
+        link: ExpenseLink?,
+    ): BotReply? {
+        val draft = link?.draft ?: return null
+        val answer = text.trim().trimEnd('.', '!')
+        if (link.view != "draft" || answer.isBlank()) return null
+        if (!link.isFresh(clock.instant())) return null
+        if (answer.normalizedExpenseName() in setOf("отмена", "не надо", "нет", "передумал", "передумала")) return result("cancelled")
+        val source = Instant.parse(link.source)
+        if (link.expected == "account_name" && simpleName.matches(answer)) {
+            return intent(user, event, Json.encodeToString(draft.copy(name = answer)), link, source)
+        }
+        if (link.expected != "owner" || link.account == null) return null
+        return resolveOwner(user, event, draft, link, source, answer)
+    }
+
+    private suspend fun resolveOwner(
+        user: CoreUser,
+        event: String,
+        draft: ExpenseIntent,
+        link: ExpenseLink,
+        source: Instant,
+        answer: String,
+    ): BotReply? {
+        if (draft.action !in setOf("purchase", "repayment")) return null
+        return guarded {
+            val state = snapshot(user, requireNotNull(link.account))
+            val people = ExpensePeople(state)
+            val id =
+                try {
+                    people.id(answer)
+                } catch (_: ExpenseClarification) {
+                    return null
+                }
+            if (id !in people.active() || (people.ownerId() != null && people.ownerId() != id)) return@guarded result("stale")
+            val resolved = draft.withPayerIdentity(people.label(id))
+            intent(user, event, Json.encodeToString(resolved), link, source)
+        }
+    }
+
+    internal fun askName(now: Instant): BotReply =
+        cards.linked(
+            BotReply(render.text("account_name")),
+            ExpenseLink(draft = ExpenseIntent("create"), view = "draft", expected = "account_name", source = now.toString()),
+        )
 
     internal suspend fun continueDeleteScope(
         user: CoreUser,
@@ -195,6 +249,9 @@ class ExpenseFlow(
                     listOf(
                         buildJsonObject {
                             put("name", data.obj("account").string("name"))
+                            val people = ExpensePeople(data)
+                            put("people", JsonArray(people.active().map { JsonPrimitive(people.label(it)) }))
+                            put("owner", people.ownerId()?.let(people::label))
                             put("categories", JsonArray(data.rows("categories").mapNotNull { it.string("name")?.let(::JsonPrimitive) }))
                         },
                     ),
@@ -351,7 +408,10 @@ class ExpenseFlow(
             onAccount(user, key, intent, state, link, source)
         } catch (issue: ExpenseClarification) {
             if (intent.action == "delete_account") return result(issue.textKey)
-            cards.linked(BotReply(render.text(issue.textKey)), ExpenseLink(selected, link?.entries.orEmpty(), intent, source.toString()))
+            cards.linked(
+                BotReply(render.text(issue.textKey)),
+                ExpenseLink(selected, link?.entries.orEmpty(), intent, source.toString(), view = "draft", expected = issue.textKey),
+            )
         }
     }
 
@@ -451,21 +511,25 @@ class ExpenseFlow(
         if (active.rows("accounts").size >= MAX_ACTIVE_ACCOUNTS) {
             return accountList(user, key, request("accounts"), render.text("account_limit"))
         }
-        val name = intent.name ?: intent.account ?: throw ExpenseClarification("details")
-        val names = intent.names.map { if (it.normalizedExpenseName() == "я") user.name ?: it else it }
-        val position = intent.ownerPosition ?: intent.names.indexOfFirst { it.normalizedExpenseName() == "я" }.takeIf { it >= 0 }
+        val name = (intent.name ?: intent.account)?.takeIf { it.isNotBlank() } ?: clarify("account_name")
+        val participants = ExpenseParticipants(intent, user.name)
         val body =
             buildJsonObject {
                 put("action", "create")
                 put("name", name)
-                put("names", JsonArray(names.map(::JsonPrimitive)))
-                put("owner_position", position)
+                participants.writeTo(this)
                 link?.draft?.takeIf { it.action != "create" }?.let {
                     put("_draft", Json.encodeToJsonElement(ExpenseIntent.serializer(), it))
                     put("_source", source.toString())
                 }
             }
-        return confirmations.confirm(user, key, body, render.text("create", "name" to name, "people" to names.joinToString(", ")))
+        val prompt =
+            if (participants.names.isEmpty()) {
+                render.text("create_empty", "name" to name)
+            } else {
+                render.text("create", "name" to name, "people" to participants.display())
+            }
+        return confirmations.confirm(user, key, body, prompt)
     }
 
     private suspend fun onAccount(
@@ -482,12 +546,35 @@ class ExpenseFlow(
         if (account.string("archived_at") != null && intent.action in setOf("purchase", "repayment")) {
             return archivedDraft(user, key, intent, account, source)
         }
+        if (intent.action == "add_person") {
+            return addParticipants(user, key, intent, snapshot)
+        }
         val body = mutation(user, intent, snapshot, link, source)
         if (intent.action in peopleActions || intent.action == "category") {
             val label = intent.name ?: intent.person ?: throw ExpenseClarification("person")
             return confirmations.confirm(user, key, body, render.text("person_change", "name" to label))
         }
         return confirmations.preview(user, key, JsonObject(body + ("version" to JsonPrimitive(account.requiredNumber("version")))))
+    }
+
+    private suspend fun addParticipants(
+        user: CoreUser,
+        key: String,
+        intent: ExpenseIntent,
+        snapshot: JsonObject,
+    ): BotReply {
+        val account = snapshot.obj("account")
+        val participants = ExpenseParticipants(intent, user.name)
+        if (participants.owner != null && ExpensePeople(snapshot).ownerId() != null) return result("owner_exists")
+        val body =
+            buildJsonObject {
+                put("action", "add_person")
+                put("account", account.requiredNumber("id"))
+                put("version", account.requiredNumber("version"))
+                participants.writeTo(this)
+            }
+        val prompt = render.text("add_people", "name" to account.string("name").orEmpty(), "people" to participants.display())
+        return confirmations.confirm(user, key, body, prompt)
     }
 
     private suspend fun archivedDraft(
@@ -844,6 +931,7 @@ class ExpenseFlow(
     private companion object {
         const val MAX_CHOICES = 8
         const val MAX_ACTIVE_ACCOUNTS = 3
+        val simpleName = Regex("""[\p{L}][\p{L}0-9_-]*""")
         val expenseWords =
             Regex(
                 "(?iuU)\\b(сч[её]т(?:а|у|ом|е|ов|ам|ами|ах|ы)?|общак[а-я]*|складчин[а-я]*|трат[а-я]*|потрат[а-я]*|" +
@@ -859,7 +947,7 @@ class ExpenseFlow(
                     """архивируй|закрой|открой|верни|перенеси|распредели|раздели|убери|сделай|назначь|создай|заведи)\b""",
             )
         val entryActions = setOf("edit_purchase", "edit_repayment", "void_purchase", "void_repayment")
-        val peopleActions = setOf("add_person", "rename_person", "leave_person", "return_person", "owner_person")
+        val peopleActions = setOf("rename_person", "leave_person", "return_person", "owner_person")
         val readAccountActions = setOf("view", "journal")
     }
 }

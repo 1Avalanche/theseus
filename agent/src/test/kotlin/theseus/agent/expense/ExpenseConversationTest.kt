@@ -467,6 +467,153 @@ class ExpenseConversationTest {
             }
         }
 
+    @Test
+    fun `owner clarification keeps both purchases after another question and restart`() =
+        runTest {
+            val turn =
+                Conversation(
+                    answer(
+                        EXPENSE_TOOL,
+                        """{"action":"purchase","account":"Дача","purchases":[
+                    {"description":"бензин туда","amount":"2500","payer":"я"},
+                    {"description":"бензин обратно","amount":"500","payer":"я"}]}""",
+                    ),
+                    answer("assistant_reply", """{"topic":"clarify_expense"}"""),
+                )
+            val question = "дача: за бензин туда платила я, 2500, обратно тоже я, 500"
+            assertEquals("Кто из участников — ты?", turn.send(question).text)
+            turn.send("счет Дача")
+            val prompt =
+                turn.llm.requests
+                    .last()
+                    .messages
+            assertTrue(prompt.any { it.content == question })
+            assertTrue(
+                prompt
+                    .last()
+                    .content
+                    .orEmpty()
+                    .contains("\"expected\":\"owner\""),
+            )
+            turn.restart()
+            assertTrue(turn.send("Настя").buttons.isNotEmpty())
+            val purchases =
+                turn.expenses.requests
+                    .single { it.boolean("preview") }
+                    .rows("purchases")
+            assertEquals(listOf(250000L, 50000L), purchases.map { it.number("kopecks") })
+            assertTrue(purchases.all { it.number("payer") == 12L })
+            assertEquals(2, turn.llm.requests.size)
+            turn.assertNoDeletes()
+        }
+
+    @Test
+    fun `a model can add several named participants to the last account without a topic keyword`() =
+        runTest {
+            val turn =
+                Conversation(
+                    answer(EXPENSE_TOOL, """{"action":"view","account":"Дача"}"""),
+                    answer(EXPENSE_TOOL, """{"action":"add_person","names":["я","Маша","Аня"]}"""),
+                )
+            turn.send("покажи счет Дача")
+            val reply = turn.send("добавь участников - я, Маша, Аня")
+            assertTrue(reply.text.contains("Дача"), reply.text)
+            val card =
+                turn.store.findOperation(
+                    UUID.fromString(
+                        reply.buttons
+                            .first()
+                            .first()
+                            .data
+                            .substringAfterLast(':'),
+                    ),
+                )
+            val body = requireNotNull(card).first.body.obj("request")
+            assertEquals(8L, body.number("account"))
+            assertEquals(0L, body.number("owner_position"))
+            assertEquals("""["Маша","Маша","Аня"]""", body["names"].toString())
+            assertTrue(
+                turn.llm.requests
+                    .last()
+                    .messages
+                    .last()
+                    .content
+                    .orEmpty()
+                    .contains("Настя"),
+            )
+            turn.assertNoDeletes()
+        }
+
+    @Test
+    fun `creation asks for a missing name and avoids empty participants line`() =
+        runTest {
+            val turn = Conversation()
+            assertEquals("Как назовём счёт?", turn.send("создай новый счет").text)
+            turn.restart()
+            val reply = turn.send("Пример")
+            assertEquals("Открыть счёт «Пример» без участников?", reply.text)
+            assertTrue(reply.buttons.isNotEmpty())
+            assertTrue(turn.llm.requests.isEmpty())
+        }
+
+    @Test
+    fun `annotated owner name is normalized and legacy record still resolves self`() =
+        runTest {
+            for (name in listOf("Настя (я)", "я (Настя)")) {
+                val turn = Conversation(answer(EXPENSE_TOOL, """{"action":"create","name":"Дача","names":["$name","Маша","Аня"]}"""))
+                val reply = turn.send("открой счет Дача - я, Маша и Аня")
+                val card =
+                    turn.store.findOperation(
+                        UUID.fromString(
+                            reply.buttons
+                                .first()
+                                .first()
+                                .data
+                                .substringAfterLast(':'),
+                        ),
+                    )
+                val body = requireNotNull(card).first.body.obj("request")
+                assertEquals(0L, body.number("owner_position"))
+                assertEquals("""["Настя","Маша","Аня"]""", body["names"].toString())
+                val people = ExpensePeople(json("""{"account":{},"people":[{"name":"$name","id":9}]}"""))
+                assertEquals(9L, people.id("я"))
+                assertEquals(9L, people.id("Настя"))
+            }
+        }
+
+    @Test
+    fun `model can interpret a compound name only during a live creation request`() =
+        runTest {
+            val call = answer(EXPENSE_TOOL, """{"action":"create","name":"Летняя дача"}""")
+            val turn = Conversation(call)
+            turn.send("создай новый счет")
+            val card = turn.send("пусть будет Летняя дача")
+            assertTrue(card.buttons.isNotEmpty(), card.text)
+            assertTrue(card.text.contains("Летняя дача"))
+            val cancelled = Conversation()
+            cancelled.send("создай новый счет")
+            assertEquals("Отменил.", cancelled.send("отмена").text)
+        }
+
+    @Test
+    fun `model switches from reminders to an expense with evidence outside topic patterns`() =
+        runTest {
+            val purchase =
+                answer(
+                    EXPENSE_TOOL,
+                    """{"action":"purchase","account":"Дача",
+                "purchases":[{"description":"такси","amount":"750","payer":"Аня"}]}""",
+                )
+            for (amount in listOf("750", "950")) {
+                val turn = Conversation(answer("list_reminders", "{}"), purchase)
+                turn.send("покажи мои напоминания")
+                val reply = turn.send("с Ани $amount за такси")
+                assertEquals(amount == "750", reply.buttons.isNotEmpty(), reply.text)
+                assertEquals(amount == "750", turn.expenses.requests.any { it.boolean("preview") })
+                assertTrue(turn.expenses.commits.isEmpty())
+            }
+        }
+
     private fun answer(
         name: String,
         args: String,
@@ -587,7 +734,7 @@ class ExpenseConversationTest {
             val archive = """{"id":9,"name":"${archivedName ?: "Поездка"}","version":2,"archived_at":"$now","timezone":"Europe/Moscow"}"""
             val account = if (request.number("account") == 9L) archive else active
             val snapshot = """{"account":$account,"total":0,"count":0,"owner_participant":10,
-                "balances":[],"people":[{"id":10,"name":"Аня","active":true},{"id":11,"name":"Маша","active":true}]}"""
+                "balances":[],"people":[{"id":10,"name":"Аня","active":true},{"id":11,"name":"Маша","active":true},{"id":12,"name":"Настя","active":true}]}"""
             val scope = request.string("scope")
             val accounts = if (scope == "all") "$active,$archive" else archive
             val response =

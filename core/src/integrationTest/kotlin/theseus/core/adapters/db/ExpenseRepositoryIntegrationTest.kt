@@ -171,6 +171,24 @@ class ExpenseRepositoryIntegrationTest {
         }
 
     @Test
+    fun `group addition binds owner once and exposes names in dialog context`() =
+        runBlocking {
+            val userId = owner(8989).id
+            val account = expenses.create(userId, NewExpenseAccount("Пример", emptyList()), now).account
+            val names = listOf("Настя", "Маша", "Аня")
+            val members = expenses.addParticipants(userId, account.revision(), names, 0)
+            val saved = ledger(userId, account.id).account
+            assertEquals(1L, saved.version)
+            assertEquals(members.first().id, saved.ownerParticipantId)
+            val context = expenses.dialogContext(userId).single()
+            assertEquals(names, context.people)
+            assertEquals("Настя", context.owner)
+            assertError(ErrorCode.INVALID_ARGUMENTS) { expenses.addParticipants(userId, saved.revision(), names, 1) }
+            assertError(ErrorCode.INVALID_ARGUMENTS) { expenses.addParticipants(userId, saved.revision(), List(28) { "А" }, null) }
+            assertEquals(members, ledger(userId, account.id).participants)
+        }
+
+    @Test
     fun `a returning participant keeps the same id and a place at thirty`() =
         runBlocking {
             val userId = owner(8002).id
@@ -611,7 +629,7 @@ class ExpenseRepositoryIntegrationTest {
                     .jsonArray
                     .single()
                     .jsonObject
-            assertEquals(setOf("name", "categories"), accountContext.keys)
+            assertEquals(setOf("name", "categories", "people", "owner"), accountContext.keys)
             assertEquals(
                 "Транспорт",
                 accountContext

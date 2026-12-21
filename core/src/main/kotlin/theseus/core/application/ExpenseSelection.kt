@@ -31,4 +31,6 @@ data class ExpenseSelection(
 data class ExpenseDialogAccount(
     val name: String,
     val categories: List<String>,
+    val people: List<String>,
+    val owner: String?,
 )
