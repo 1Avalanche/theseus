@@ -24,6 +24,29 @@ import java.time.LocalTime
 
 class ReminderToolsTest {
     @Test
+    fun `bare hour at tool input creates a reminder at the start of that hour`() =
+        runTest {
+            val result = tools.createReminder(1, args("""{"text":"Билеты","when":{"after":{"days":1},"time":"10"}}"""))
+            assertFalse(result.isError, result.json)
+            assertTrue(result.json.contains("2026-11-03T10:00"), result.json)
+            assertEquals("invalid_time", errorCode(tools.createReminder(1, args("""{"text":"X","when":{"time":"24"}}"""))))
+        }
+
+    @Test
+    fun `one time move accepts occurrence scope only for its current slot`() =
+        runTest {
+            tools.createReminder(1, args("""{"text":"Билеты","when":{"date":"2026-11-05","time":"10:00"}}"""))
+            val command = """{"reminder_id":1,"scope":"occurrence","occurrence_local":"2026-11-05T10:00","when":{"time":"12"}}"""
+            val result = change(command)
+            assertFalse(result.isError, result.json)
+            assertTrue(result.json.contains("\"at_local\":\"2026-11-05T12:00\""), result.json)
+            assertFalse(args(result.json).containsKey("series"))
+            assertEquals("not_recurring", errorCode(change(command.replace("\"12\"", "\"13\""))))
+            val current = tools.call("get_reminder", 1, args("""{"reminder_id":1}"""), null)
+            assertTrue(current.json.contains("\"at_local\":\"2026-11-05T12:00\""), current.json)
+        }
+
+    @Test
     fun `time only patch preserves dated one time reminder in tool result and list`() =
         runTest {
             tools.createReminder(1, args("""{"text":"Написать Вадиму","when":{"date":"2026-11-30"}}"""))

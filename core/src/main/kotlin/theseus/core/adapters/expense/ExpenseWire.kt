@@ -33,6 +33,7 @@ internal data class ExpenseRequest(
     val names: List<String> = emptyList(),
     @SerialName("owner_position") val ownerPosition: Int? = null,
     val purchases: List<PurchaseInput> = emptyList(),
+    @SerialName("initial_purchases") val initialPurchases: List<PurchaseInput> = emptyList(),
     val repayment: RepaymentInput? = null,
     val preview: Boolean = false,
     val force: Boolean = false,

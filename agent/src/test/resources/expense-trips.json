@@ -1,0 +1,475 @@
+{
+  "Командировка": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "create",
+          "name": "Командировка",
+          "names": [
+            "Настя",
+            "Витя",
+            "Ира"
+          ],
+          "purchases": [
+            {
+              "description": "уборка",
+              "amount": "2100",
+              "payer": "Настя"
+            },
+            {
+              "description": "пиво",
+              "amount": "3200",
+              "payer": "Витя"
+            },
+            {
+              "description": "такси",
+              "amount": "2005",
+              "payer": "Ира"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "вода",
+              "amount": "600",
+              "payer": "Настя"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "обед",
+              "amount": "1200",
+              "payer": "Витя",
+              "people": [
+                "Витя",
+                "Ира"
+              ],
+              "except": [
+                "Настя"
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  "Дача": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "продукты",
+              "amount": "1000",
+              "payer": "я"
+            }
+          ],
+          "account": "дача",
+          "names": [
+            "я",
+            "Маша"
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "create",
+          "name": "Дача",
+          "names": [
+            "я",
+            "Маша"
+          ],
+          "purchases": [
+            {
+              "description": "продукты",
+              "amount": "1000",
+              "payer": "я"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "names": [
+            "Саша"
+          ],
+          "account": "дача",
+          "action": "add_person"
+        }
+      },
+      {
+        "tool": "expense_intent",
+        "body": {
+          "purchases": [
+            {
+              "description": "шашлык",
+              "amount": "2100",
+              "payer": "Саша",
+              "date": "2026-12-20"
+            }
+          ],
+          "action": "purchase",
+          "account": "дача"
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "add_person",
+          "purchases": [
+            {
+              "description": "уголь",
+              "payer": "Оля"
+            },
+            {
+              "description": "овощи",
+              "amount": "800"
+            }
+          ],
+          "names": [
+            "Оля"
+          ]
+        }
+      }
+    ]
+  ],
+  "Сочи": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "create",
+          "name": "Сочи",
+          "names": [
+            "Оля",
+            "Олег"
+          ],
+          "purchases": []
+        }
+      }
+    ],
+    [],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "пляж",
+              "amount": "1200",
+              "payer": "Олег",
+              "people": [
+                "я",
+                "Оля"
+              ]
+            },
+            {
+              "description": "шоколадки",
+              "amount": "900",
+              "all": true
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "edit_purchase",
+          "purchases": [
+            {
+              "description": "пляж",
+              "amount": "1500"
+            }
+          ],
+          "number": 1
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "edit_purchase",
+          "purchases": [
+            {
+              "description": "пляж",
+              "amount": "1500"
+            }
+          ],
+          "number": 1
+        }
+      },
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "edit_purchase",
+          "purchases": [
+            {
+              "description": "шоколадки",
+              "amount": "600"
+            }
+          ],
+          "number": 2
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "экскурсия",
+              "amount": "3000",
+              "payer": "я"
+            }
+          ]
+        }
+      }
+    ]
+  ],
+  "Казань": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "create",
+          "name": "Казань",
+          "names": [
+            "Лена",
+            "Максим",
+            "Дима"
+          ],
+          "purchases": []
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "квартира",
+              "amount": "16000",
+              "payer": "я"
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "бар",
+              "amount": "3000",
+              "payer": "Максим",
+              "except": [
+                "Дима"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "музей",
+              "amount": "500",
+              "payer": "Лена",
+              "perParticipant": true
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "такси",
+              "amount": "1200",
+              "payer": "Дима",
+              "people": [
+                "я",
+                "Дима"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "repayment",
+          "repayment": {
+            "from": "Максим",
+            "to": "я",
+            "amount": "2000"
+          }
+        }
+      }
+    ]
+  ],
+  "Питер": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "create",
+          "name": "Питер",
+          "names": [
+            "я",
+            "Катя",
+            "Сережа"
+          ],
+          "purchases": []
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "поезд",
+              "amount": "4500",
+              "payer": "Катя"
+            }
+          ],
+          "account": "Питер"
+        }
+      }
+    ],
+    [
+      {
+        "tool": "create_reminder",
+        "body": {
+          "text": "купить билеты обратно",
+          "when": {
+            "date": "2026-12-22",
+            "time": "10:00"
+          }
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "завтрак",
+              "amount": "1800",
+              "payer": "Сережа"
+            }
+          ],
+          "account": "Питер"
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "парковка",
+              "amount": "800",
+              "payer": "я"
+            }
+          ],
+          "account": "Казань"
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "purchases": [
+            {
+              "description": "сувениры",
+              "amount": "900",
+              "payer": "я",
+              "people": [
+                "я",
+                "Катя"
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    [
+      {
+        "tool": "update_reminder",
+        "body": {
+          "reminder_id": 1,
+          "when": {
+            "time": "12:00"
+          }
+        }
+      }
+    ],
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "view",
+          "account": "Питер"
+        }
+      }
+    ]
+  ]
+}

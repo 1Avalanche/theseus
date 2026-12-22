@@ -178,7 +178,7 @@ class ExpenseConversationTest {
             saveDelivered(store, "menu", requireNotNull(handler.handleReply(user.chatId, "покажи все счета", "menu")))
             handler.handleReply(user.chatId, "покажи мои напоминания", "switch")
             assertEquals(listOf("list_reminders"), reminders.calls.map { it.second })
-            assertEquals(listOf("accounts"), core.requests.map { it.string("action") })
+            assertEquals(listOf("accounts", "dialog_context"), core.requests.map { it.string("action") })
         }
 
     @Test
@@ -234,7 +234,7 @@ class ExpenseConversationTest {
                 val reply = turn.send(text)
                 val expected = if (name == "delete_reminder") "list_reminders" else name
                 assertEquals(listOf(expected), turn.reminders.calls.map { it.second }, text)
-                assertEquals(listOf("accounts"), turn.expenses.requests.map { it.string("action") }, text)
+                assertEquals(listOf("accounts", "dialog_context"), turn.expenses.requests.map { it.string("action") }, text)
                 if (name == "delete_reminder") assertTrue(reply.buttons.isNotEmpty(), text)
                 val request = turn.llm.requests.single()
                 assertTrue(request.tools.any { it.name == EXPENSE_TOOL })
@@ -254,7 +254,7 @@ class ExpenseConversationTest {
                 val reply = turn.send("напомни завтра оплатить счет")
                 assertEquals(texts.get("reply.clarify"), reply.text)
                 assertTrue(reply.parts.isEmpty())
-                assertEquals(listOf("accounts"), turn.expenses.requests.map { it.string("action") })
+                assertEquals(listOf("accounts", "dialog_context"), turn.expenses.requests.map { it.string("action") })
                 assertTrue(turn.reminders.calls.isEmpty())
             }
         }
@@ -388,7 +388,7 @@ class ExpenseConversationTest {
             val accounts = Conversation(listing)
             accounts.send("покажи мои напоминания")
             accounts.send("покажи все счета")
-            assertEquals(listOf("accounts"), accounts.expenses.requests.map { it.string("action") })
+            assertEquals(listOf("dialog_context", "accounts"), accounts.expenses.requests.map { it.string("action") })
             assertEquals(1, accounts.llm.requests.size)
 
             val balance = Conversation(answer(EXPENSE_TOOL, """{"action":"view","account":"Дача"}"""))
@@ -411,7 +411,7 @@ class ExpenseConversationTest {
         }
 
     @Test
-    fun `four successive topic switches keep both schemas and isolate structured context`() =
+    fun `four successive topic switches keep both schemas and retain structured context`() =
         runTest {
             val list = answer("list_reminders", "{}")
             val view = answer(EXPENSE_TOOL, """{"action":"view","account":"Дача"}""")
@@ -434,8 +434,8 @@ class ExpenseConversationTest {
                         .orEmpty()
                 val isReminder = index % 2 == 0
                 assertTrue(latest.contains(texts.get(if (isReminder) "context.topic_reminder" else "context.topic_expense")))
-                assertEquals(!isReminder, latest.contains("Справочник счетов"))
-                assertTrue(!latest.contains("Последний экран расходов"))
+                assertTrue(latest.contains("Справочник счетов"))
+                assertEquals(isReminder, latest.contains("Последний экран расходов"), "Ход $index")
                 assertTrue(request.messages.count { it.role == Role.USER } > 1)
             }
             turn.assertNoDeletes()
@@ -741,7 +741,8 @@ class ExpenseConversationTest {
                 when (request.string("action")) {
                     "accounts" -> """{"accounts":[$active]}"""
                     "archive_list" -> if (archivedName == null) """{"accounts":[]}""" else """{"accounts":[$archive]}"""
-                    "dialog_context" -> """{"accounts":[{"name":"Дача","categories":["Еда"]}]}"""
+                    "dialog_context" ->
+                        """{"accounts":[{"name":"Дача","people":["Аня","Маша","Настя"],"owner":"Аня","categories":["Еда"]}]}"""
                     "snapshot" -> snapshot
                     "purchase" -> """{"snapshot":$snapshot,"after":[]}"""
                     "delete_account" -> """{"snapshot":$snapshot,"entry_count":0}"""

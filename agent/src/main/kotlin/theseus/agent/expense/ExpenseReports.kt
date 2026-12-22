@@ -47,8 +47,11 @@ internal class ExpenseReports(
                 "total" to money(snapshot.requiredNumber("total")),
             )
         val lines = if (person == null) byDate(entries, people) else byPerson(entries, people, person)
-        val link =
-            ExpenseLink(account.requiredNumber("id"), entries.map { EntryLink("purchase", it.requiredNumber("id")) }, view = "report")
+        val links =
+            entries.map { row ->
+                EntryLink("purchase", row.requiredNumber("id"), row.string("description")?.takeIf { person != null })
+            }
+        val link = ExpenseLink(account.requiredNumber("id"), links, view = "report")
         return cards.linkedJournal(listOf(title) + lines.ifEmpty { listOf(render.text("no_purchases")) }, emptyList(), link)
     }
 
@@ -68,6 +71,7 @@ internal class ExpenseReports(
                     "date" to displayDate(row.string("date")),
                     "total" to money(row.requiredNumber("total")),
                     "description" to row.string("description").orEmpty(),
+                    "shares" to beneficiaries(row, people),
                 )
             }
     }
@@ -77,23 +81,32 @@ internal class ExpenseReports(
         people: ExpensePeople,
     ): List<String> =
         buildList {
-            val all = people.active().toSet()
             entries.groupBy { it.string("date") }.forEach { (date, purchases) ->
                 if (isNotEmpty()) add("")
                 add(displayDate(date))
                 for (row in purchases) {
-                    val ids = row.rows("shares").map { it.requiredNumber("person") }
-                    val shares = if (ids.toSet() == all) render.text("report_all") else ids.joinToString(", ", transform = people::label)
                     val payment =
                         render.text(
                             "report_payment",
                             "person" to people.label(row.requiredNumber("payer")),
                             "total" to money(row.requiredNumber("total")),
                             "description" to row.string("description").orEmpty(),
-                            "shares" to shares,
+                            "shares" to beneficiaries(row, people),
                         )
                     add("    $payment")
                 }
             }
         }
+
+    private fun beneficiaries(
+        row: JsonObject,
+        people: ExpensePeople,
+    ): String {
+        val ids = row.rows("shares").map { it.requiredNumber("person") }
+        return if (ids.toSet() == people.active().toSet()) {
+            render.text("report_all")
+        } else {
+            ids.joinToString(", ", transform = people::label)
+        }
+    }
 }

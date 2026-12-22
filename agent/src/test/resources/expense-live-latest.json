@@ -1,0 +1,141 @@
+{
+  "cases": [
+    {
+      "case_id": "expense-trip-1-step-2",
+      "input": "еще я (Настя) 600 за воду",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\":\"purchase\",\"purchases\":[{\"amount\":\"600\",\"description\":\"вода\",\"splitEvidence\":\"я (Настя) 600 за воду\",\"payer\":\"Настя\",\"people\":[\"Настя\"]}],\"account\":\"Командировка\"}"
+          }
+        ]
+      },
+      "retry": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"purchase\", \"account\": \"Командировка\", \"purchases\": [{\"description\":\"вода\",\"amount\":\"600\",\"payer\":\"Настя\",\"all\":true}]}"
+          }
+        ]
+      },
+      "retry_hint": "Проверь доли"
+    },
+    {
+      "case_id": "expense-trip-2-step-1",
+      "input": "заведи дачу. я и Маша. я 1000 продукты",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"ownerPosition\":0,\"names\":[\"я\",\"Маша\"],\"action\":\"create\",\"purchases\":[{\"amount\":\"1000\",\"payer\":\"я\",\"description\":\"продукты\"}]}"
+          }
+        ]
+      },
+      "retry": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"create\", \"name\": \"дача\", \"names\": [\"Настя\",\"Маша\"], \"ownerPosition\": 0, \"purchases\": [{\"payer\":\"я\",\"amount\":\"1000\",\"description\":\"продукты\"}]}"
+          }
+        ]
+      },
+      "retry_hint": "Проверь название"
+    },
+    {
+      "case_id": "expense-trip-2-step-3",
+      "input": "еще добавь Олю, она купила уголь и 800 отдала за овощи",
+      "model": "anthropic/claude-haiku-5.5",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"add_person\", \"account\": \"дача\", \"names\": [\"Оля\"], \"purchases\": [{\"description\":\"овощи\",\"amount\":\"800\",\"payer\":\"Оля\",\"all\":true}]}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-2-step-3",
+      "input": "еще добавь Олю, она купила уголь и 800 отдала за овощи",
+      "model": "qwen/qwen3.8-flash",
+      "answer": {
+        "content": "Добавить в счёт «дача» участников: Оля?\n21.12.2026 · уголь · без суммы\nОплата: Оля\n\n21.12.2026 · овощи · 800 ₽\nОплата: Оля",
+        "calls": []
+      },
+      "retry": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"add_person\", \"names\": \n[\"Оля\"]\n\n, \"account\": \"дача\", \"purchases\": \n[{\"description\": \"овощи\", \"amount\": \"800\", \"payer\": \"Оля\", \"all\": true}]\n\n}"
+          }
+        ]
+      },
+      "retry_hint": "вызови expense_intent"
+    },
+    {
+      "case_id": "expense-trip-4-step-3",
+      "input": "Максим 3000 бар, Дима с нами не ходил",
+      "model": "qwen/qwen3.8-flash",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"purchase\", \"account\": \"Казань\", \"purchases\": \n[{\"description\": \"бар\", \"amount\": \"3000\", \"currency\": \"₽\", \"payer\": \"Максим\", \"people\": [\"Настя\", \"Лена\", \"Максим\"], \"splitEvidence\": \"Дима с нами не ходил\"}]\n\n}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-5-step-2",
+      "input": "в питер запиши Катя 4500 за поезд",
+      "model": "qwen/qwen3.8-flash",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"purchase\", \"account\": \"Питер\", \"purchases\": \n[{\"amount\": \"4500\", \"currency\": \"₽\", \"date\": \"today\", \"description\": \"поезд\", \"payer\": \"Катя\"}]\n\n}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-5-step-3",
+      "input": "напомни завтра в 10 купить билеты обратно",
+      "model": "anthropic/claude-haiku-5.5",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "create_reminder",
+            "arguments": "{\"text\": \"купить билеты обратно\", \"when\": {\"after\":{\"days\":1},\"time\":\"10\"}}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-5-step-7",
+      "input": "перенеси на 12",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "update_reminder",
+            "arguments": "{\"scope\":\"occurrence\",\"occurrence_local\":\"2026-12-22T10:00\",\"when\":{\"time\":\"12:00\"},\"reminder_id\":1}"
+          }
+        ]
+      }
+    }
+  ]
+}

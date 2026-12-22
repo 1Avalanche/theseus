@@ -218,6 +218,21 @@ class ExpenseRepositoryIntegrationTest {
         }
 
     @Test
+    fun `zero purchase is stored with its participants and leaves balances unchanged`() =
+        runBlocking {
+            val userId = owner(8067).id
+            val created = create(userId)
+            expenses.addPurchases(userId, created.account.revision(), listOf(purchase(created, 0)))
+
+            val stored = ledger(userId, created.account.id)
+            val entry = stored.purchases.single()
+            assertEquals(0L, entry.totalKopecks)
+            assertEquals(created.participants.map { it.id }, entry.shares.map { it.participantId })
+            assertTrue(entry.shares.all { it.kopecks == 0L })
+            assertTrue(stored.summarize().byParticipant.all { it.balance == 0L })
+        }
+
+    @Test
     fun `invalid second purchase or overflow rolls back an entire batch and its version`() =
         runBlocking {
             val userId = owner(8003).id
@@ -403,6 +418,64 @@ class ExpenseRepositoryIntegrationTest {
             assertFalse(recovered.keep(ref, late))
             assertEquals(1L, ledger(owner.id, account.id).account.version)
             assertFalse(recovered.pending(ref))
+        }
+
+    @Test
+    fun `initial purchases commit with participants and roll back together on invalid references`() =
+        testApplication {
+            val owner = owner(8977)
+            val clock = Clock.fixed(now, ZoneOffset.UTC)
+            val api = ExpenseApi(ExpenseService(expenses, clock), DatabaseOperations(db), clock)
+            application { routing { api.install(this) } }
+
+            suspend fun send(
+                body: String,
+                key: UUID? = null,
+            ): Pair<Int, JsonObject> {
+                val response =
+                    client.post("/internal/v1/expenses/${owner.id}") {
+                        contentType(ContentType.Application.Json)
+                        key?.let { header("Idempotency-Key", it.toString()) }
+                        setBody(body)
+                    }
+                return response.status.value to Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }
+            val create = """{"action":"create","name":"Командировка","names":["Настя","Витя","Ира"],"confirmed_at":"$now",
+                "initial_purchases":[
+                {"date":"$date","description":"уборка","payer":-1,"kopecks":210000,"people":[-1,-2,-3]},
+                {"date":"$date","description":"пиво","payer":-2,"kopecks":320000,"people":[-1,-2,-3]},
+                {"date":"$date","description":"такси","payer":-3,"kopecks":200500,"people":[-1,-2,-3]}]}"""
+            val preview = send(create.dropLast(1) + ""","preview":true}""")
+            assertEquals(
+                "730500",
+                preview.second
+                    .getValue("batch_total")
+                    .jsonPrimitive.content,
+            )
+            assertTrue(expenses.listActive(owner.id).isEmpty())
+            assertEquals(400, send(create.replace("-3", "-4"), UUID.randomUUID()).first)
+            assertTrue(expenses.listActive(owner.id).isEmpty())
+            val key = UUID.randomUUID()
+            val receipt = send(create, key)
+            assertEquals(200, receipt.first)
+            assertEquals(receipt, send(create, key))
+            val id = expenses.listActive(owner.id).single().id
+            val state = ledger(owner.id, id)
+            assertEquals(state.participants.map { it.id }, state.purchases.sortedBy { it.id }.map { it.payerId })
+            assertTrue(state.purchases.all { it.shares.size == 3 })
+            val add = """{"action":"add_person","account":$id,"version":${state.account.version},"names":["Саша"],
+                "confirmed_at":"$now","initial_purchases":[{"date":"$date","description":"ужин","payer":-1,
+                "kopecks":200000,"people":[${state.participants.first().id},-1]}]}"""
+            assertEquals(400, send(add.replace(":-1", ":-2"), UUID.randomUUID()).first)
+            assertEquals(state, ledger(owner.id, id))
+            assertEquals(200, send(add, UUID.randomUUID()).first)
+            assertEquals(409, send(add, UUID.randomUUID()).first)
+            val updated = ledger(owner.id, id)
+            assertEquals(4, updated.purchases.size)
+            assertEquals(
+                updated.participants.single { it.name == "Саша" }.id,
+                updated.purchases.single { it.description == "ужин" }.payerId,
+            )
         }
 
     @Test

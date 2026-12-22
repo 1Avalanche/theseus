@@ -12,15 +12,18 @@ class PurchaseAmountTest {
             assertEquals(125_050L, parseRubles(it), it)
         }
         assertEquals(1L, parseRubles("0,01"))
+        assertEquals(0L, parseRubles("0"))
+        assertEquals(0L, parseRubles("0,00"))
         assertEquals(Long.MAX_VALUE, parseRubles("92233720368547758,07"))
     }
 
     @Test
-    fun `rejects zero negatives fractional kopecks and overflow`() {
-        listOf("0", "-1", "1,005", "1 25", "1e3", "92233720368547758,08").forEach {
+    fun `rejects negatives fractional kopecks and overflow`() {
+        listOf("-1", "1,005", "1 25", "1e3", "92233720368547758,08").forEach {
             assertNull(parseRubles(it), it)
         }
         assertThrows<ArithmeticException> { PurchaseAmount(Long.MAX_VALUE, AmountBasis.PER_PARTICIPANT).totalFor(2) }
+        assertThrows<IllegalArgumentException> { PurchaseAmount(-1, AmountBasis.TOTAL) }
     }
 
     @Test

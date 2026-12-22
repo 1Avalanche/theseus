@@ -31,6 +31,8 @@ internal class EvalData(
             }
         }
 
+    val expenseFeedback = cases.filter { it.string("id").startsWith("expense-missing-amount-") }
+
     init {
         require(models.size == models.distinct().size && models.isNotEmpty())
         require(cases.map { it.string("id") }.distinct().size == cases.size)

@@ -25,6 +25,9 @@ dependencies {
     testImplementation(libs.ktor.client.mock)
     // Eval использует настоящий домен core только в тестовом classpath.
     testImplementation(project(":core"))
+    testImplementation(libs.ktor.server.test.host)
+    testImplementation(platform(libs.testcontainers.bom))
+    testImplementation(libs.testcontainers.postgresql)
 }
 
 testing {
@@ -47,10 +50,25 @@ testing {
 }
 tasks.check { dependsOn(testing.suites.named("integrationTest")) }
 
+tasks.test { useJUnitPlatform { excludeTags("expense-trips") } }
+val expenseTripsTest =
+    tasks.register<Test>("expenseTripsTest") {
+        group = "verification"
+        description = "Сквозные сценарии поездок с PostgreSQL и записанными ответами инструментов"
+        testClassesDirs =
+            sourceSets.test
+                .get()
+                .output.classesDirs
+        classpath = sourceSets.test.get().runtimeClasspath
+        useJUnitPlatform { includeTags("expense-trips") }
+        shouldRunAfter(tasks.test)
+    }
+tasks.check { dependsOn(expenseTripsTest) }
+
 // Платный прогон запускается явно; build только компилирует раннер и проверяет его фейками.
 tasks.register<JavaExec>("eval") {
     group = "verification"
-    description = "Eval: validate, smoke, run или report; без аргументов — локальная валидация"
+    description = "Eval: validate, smoke, expense-feedback, expense-trips, expense-steps, run или report"
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass = "theseus.agent.eval.EvalMainKt"
     workingDir = rootProject.projectDir

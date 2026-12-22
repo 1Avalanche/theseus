@@ -364,7 +364,7 @@ class MessageHandlerTest {
                         session =
                             session.copy(
                                 entries =
-                                    (1..22).map {
+                                    (1..26).map {
                                         theseus.agent.dialog.DialogEntry(
                                             it.toLong(),
                                             if (it % 2 ==

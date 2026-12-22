@@ -27,6 +27,7 @@ import theseus.core.application.expense.JournalPosition
 import theseus.core.domain.DomainException
 import theseus.core.domain.ErrorCode
 import theseus.core.domain.expense.ExpenseLedger
+import theseus.core.domain.expense.ExpenseParticipant
 import theseus.core.domain.user.AccountException
 import java.time.Clock
 import java.time.DateTimeException
@@ -52,6 +53,9 @@ class ExpenseApi(
                     val owner = requireNotNull(call.parameters["owner"]?.toLongOrNull())
                     val raw = Json.parseToJsonElement(call.receiveText()).jsonObject
                     val request = Json.decodeFromJsonElement(ExpenseRequest.serializer(), raw)
+                    if (request.initialPurchases.isNotEmpty()) {
+                        require(request.action in setOf("create", "add_person") && request.purchases.isEmpty())
+                    }
                     if (request.action == "delete_accounts") {
                         request.deletionScope()
                         val fields = if (request.preview) groupPreviewFields else groupChangeFields
@@ -122,8 +126,8 @@ class ExpenseApi(
     private suspend fun read(
         owner: Long,
         request: ExpenseRequest,
-    ): JsonObject {
-        return when (request.action) {
+    ): JsonObject =
+        when (request.action) {
             "accounts" -> buildJsonObject { put("accounts", repository.listActive(owner).array { it.json() }) }
             "archive_list" -> archivePage(owner, request)
             "dialog_context" ->
@@ -158,14 +162,8 @@ class ExpenseApi(
                     put("fingerprint", selection.fingerprint)
                 }
             }
+            "create" -> previewCreate(owner, request)
             else -> {
-                if (request.action == "create" && request.preview) {
-                    repository.listActive(owner)
-                    return buildJsonObject {
-                        put("name", requireNotNull(request.name))
-                        put("names", request.names.array(::JsonPrimitive))
-                    }
-                }
                 val ledger = service.find(owner, requireNotNull(request.account))
                 when (request.action) {
                     "snapshot" -> ledger.json()
@@ -176,11 +174,10 @@ class ExpenseApi(
                             put("pending", reviews?.pending(ledger.reviewRef()) == true)
                         }
                     "purchase_entry", "repayment_entry" -> existingEntry(ledger, request)
-                    else -> preview(ledger, request)
+                    else -> if (request.initialPurchases.isEmpty()) preview(ledger, request) else previewInitial(ledger, request)
                 }
             }
         }
-    }
 
     private suspend fun archivePage(
         owner: Long,
@@ -245,6 +242,27 @@ class ExpenseApi(
         } ?: throw DomainException(ErrorCode.NOT_FOUND)
     }
 
+    private suspend fun previewCreate(
+        owner: Long,
+        request: ExpenseRequest,
+    ): JsonObject {
+        repository.listActive(owner)
+        if (request.initialPurchases.isNotEmpty()) return previewInitial(request.newLedger(owner, clock.instant()), request)
+        return buildJsonObject {
+            put("name", requireNotNull(request.name))
+            put("names", request.names.array(::JsonPrimitive))
+        }
+    }
+
+    private fun previewInitial(
+        ledger: ExpenseLedger,
+        request: ExpenseRequest,
+    ): JsonObject {
+        val version = if (request.action == "create") ledger.account.version else request.version
+        val purchase = request.copy(action = "purchase", version = version, purchases = request.initialPurchases)
+        return preview(ledger.withProposedParticipants(request), purchase)
+    }
+
     private fun preview(
         ledger: ExpenseLedger,
         request: ExpenseRequest,
@@ -298,12 +316,14 @@ class ExpenseApi(
             return buildJsonObject { put("kept", kept) }
         }
         if (request.action == "create") {
-            return repository
-                .create(
-                    owner,
-                    NewExpenseAccount(requireNotNull(request.name), request.names, request.ownerPosition),
-                    clock.instant(),
-                ).json()
+            val created =
+                repository
+                    .create(
+                        owner,
+                        NewExpenseAccount(requireNotNull(request.name), request.names, request.ownerPosition),
+                        clock.instant(),
+                    )
+            return withInitialPurchases(owner, created, created.participants, request)
         }
         if (request.action == "delete_accounts") {
             val count = repository.deleteSelection(owner, request.deletionScope(), requireNotNull(request.fingerprint))
@@ -324,13 +344,16 @@ class ExpenseApi(
             "edit_repayment" -> repository.editRepayment(owner, revision, entry(), requireNotNull(request.repayment).draft())
             "void_purchase" -> repository.editPurchase(owner, revision, entry(), null)
             "void_repayment" -> repository.editRepayment(owner, revision, entry(), null)
-            "add_person" ->
-                repository.addParticipants(
-                    owner,
-                    revision,
-                    request.names.ifEmpty { listOf(requireNotNull(request.name)) },
-                    request.ownerPosition,
-                )
+            "add_person" -> {
+                val added =
+                    repository.addParticipants(
+                        owner,
+                        revision,
+                        request.names.ifEmpty { listOf(requireNotNull(request.name)) },
+                        request.ownerPosition,
+                    )
+                return withInitialPurchases(owner, service.find(owner, revision.accountId), added, request)
+            }
             "rename_person" -> repository.nameParticipant(owner, revision, entry(), requireNotNull(request.name))
             "leave_person", "return_person" -> repository.setParticipantActive(owner, revision, entry(), request.action == "return_person")
             "category" -> repository.addCategory(owner, revision, requireNotNull(request.name))
@@ -341,6 +364,18 @@ class ExpenseApi(
             else -> invalid()
         }
         return service.find(owner, revision.accountId).json()
+    }
+
+    private suspend fun withInitialPurchases(
+        owner: Long,
+        ledger: ExpenseLedger,
+        added: List<ExpenseParticipant>,
+        request: ExpenseRequest,
+    ): JsonObject {
+        if (request.initialPurchases.isEmpty()) return ledger.json()
+        val revision = ExpenseRevision(ledger.account.id, ledger.account.version)
+        val purchases = request.initialPurchases.map { it.resolveParticipants(added) }
+        return addTransactions(owner, revision, request.copy(action = "purchase", purchases = purchases))
     }
 
     private suspend fun addTransactions(

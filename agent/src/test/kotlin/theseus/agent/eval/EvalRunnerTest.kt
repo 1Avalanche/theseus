@@ -398,9 +398,24 @@ class EvalRunnerTest {
 
     @Test fun `all fixture contexts initialize actual core without network`() {
         val data = data()
-        assertEquals(146, data.cases.size)
+        assertEquals(151, data.cases.size)
+        assertEquals(4, data.expenseFeedback.size)
         data.cases.forEach { EvalHarness(data, it) }
     }
+
+    @Test fun `expense feedback checks both tool arguments and the actual amount question`() =
+        runBlocking {
+            val data = data()
+            val args = """{"action":"purchase","purchases":[{"description":"пиво","payer":"Паша","people":["Оля","я","Паша"]}]}"""
+            val call = ToolCall("p", "expense_intent", args)
+            for (case in data.expenseFeedback) {
+                val harness = EvalHarness(data, case)
+                val response = harness.run(script(call))
+                val matcher = EvalMatcher(harness.context)
+                assertEquals("true", matcher.assess(case, listOf(call), response?.text, false)["automatic_pass"].toString())
+                assertEquals("false", matcher.assess(case, listOf(call), "Уточни счёт", false)["automatic_pass"].toString())
+            }
+        }
 
     @Test fun `budget survives restart and unknown cost retains reserve`() {
         val file = temporary.resolve("budget.json")

@@ -204,7 +204,13 @@ internal class ExpenseCards(
                                 it.second?.status == STORED
                         } ?: return link
                     val result = requireNotNull(applied.second).body
-                    link.copy(entries = applied.first.body.appliedEntries(result), source = null, expected = null, view = "receipt")
+                    link.copy(
+                        account = result.obj("account").number("id") ?: link.account,
+                        entries = applied.first.body.appliedEntries(result),
+                        source = null,
+                        expected = null,
+                        view = "receipt",
+                    )
                 }
             }
 
@@ -238,7 +244,7 @@ internal fun expenseLinkPayload(key: String): String? =
 
 /** Связь строится только по квитанции подтверждённой операции. */
 internal fun JsonObject.appliedEntries(result: JsonObject): List<EntryLink> {
-    val action = string("action") ?: return emptyList()
+    val action = if (rows("initial_purchases").isNotEmpty()) "purchase" else string("action") ?: return emptyList()
     return when (action) {
         "purchase", "repayment" ->
             (result["applied"] as? kotlinx.serialization.json.JsonArray).orEmpty().map {

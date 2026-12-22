@@ -224,6 +224,16 @@ class ExpenseFlowTest {
     }
 
     @Test
+    fun `explicit people and exclusions must agree`() {
+        val drafts = ExpenseDrafts(snapshot, now)
+        val item = PurchaseIntent("Обед", "1200", payer = "Аня", people = listOf("Аня", "Саша"), except = listOf("Маша"))
+        assertEquals("[11,12]", drafts.purchase(item)["people"].toString())
+        assertThrows<ExpenseClarification> { drafts.purchase(item.copy(except = listOf("Аня"))) }
+        assertThrows<ExpenseClarification> { drafts.purchase(item.copy(except = listOf("Маша", "Маша"))) }
+        assertThrows<ExpenseClarification> { drafts.purchase(item.copy(people = listOf("Аня"))) }
+    }
+
+    @Test
     fun `backdated purchase uses original date and asks for composition after a change`() {
         val source = now.minusSeconds(86_400)
         val all = PurchaseIntent("Бензин", "100", payer = "я", all = true)
@@ -272,7 +282,7 @@ class ExpenseFlowTest {
                 assertTrue(batch.all { it["people"].toString() == "[10,11,12]" })
                 assertTrue(core.commits.isEmpty())
                 assertEquals(2, llm.requests.size)
-                assertFalse(
+                assertTrue(
                     llm.requests[0]
                         .tools
                         .single { it.name == EXPENSE_TOOL }
@@ -440,7 +450,8 @@ class ExpenseFlowTest {
                {"description":"Пляж","amount":"500","perParticipant":true,"payer":"Саша","people":["я","Аня"]},
                {"description":"Бензин","amount":"2000","payer":"я","all":true,"except":["Саша"]}]}"""
             val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_TOOL, intent))))
-            val card = requireNotNull(handler(llm, flow(core, store)).handleReply(user.chatId, "Пляж по 500 и бензин 2000", "message"))
+            val text = "Саша пляж по 500 за меня и Аню, я бензин 2000 на всех без Саши"
+            val card = requireNotNull(handler(llm, flow(core, store)).handleReply(user.chatId, text, "message"))
             assertTrue(card.text.contains("1 000 ₽"))
             assertTrue(core.commits.isEmpty())
             val preview = core.requests.single { it.boolean("preview") }
@@ -455,7 +466,7 @@ class ExpenseFlowTest {
                     .data
             val first = flow(core, store).callback(Incoming("callback1", user.chatId, callback = data), user)
             val repeated = flow(core, store).callback(Incoming("callback2", user.chatId, callback = data), user)
-            assertEquals("Счет: Дача · Всего: 1 000 ₽", first.text)
+            assertEquals("Сохранено", first.text)
             assertTrue(first.buttons.isEmpty())
             assertEquals("Эта карточка уже обработана.", repeated.text)
             assertEquals(1, core.commits.size)
@@ -543,7 +554,7 @@ class ExpenseFlowTest {
             val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_TOOL, intent))))
             val before = core.requests.size
             handler(llm, flow(core, store)).handleReply(user.chatId, "Напомни заплатить 500", "reminder")
-            assertEquals(before, core.requests.size)
+            assertTrue(core.requests.drop(before).all { it.string("action") == "dialog_context" })
             assertTrue(core.commits.isEmpty())
         }
 

@@ -169,11 +169,12 @@ class ConversationMemoryTest {
             val history =
                 memory.history(store.session) { request ->
                     assertEquals("summary", request.role)
+                    assertEquals(Role.ASSISTANT, request.messages.last().role)
                     assertEquals(1000, request.maxOutputTokens)
                     assertTrue(request.tools.isEmpty())
                     "Саммари".repeat(500)
                 }
-            assertEquals(11L, store.summarizedUntil)
+            assertEquals(10L, store.summarizedUntil)
             assertEquals("Сообщение 12", history[1].content)
             assertTrue(ContextBudget.size(history.first().content!!) <= 1000)
             assertEquals("Сообщение 30", history.last().content)
@@ -225,8 +226,9 @@ class ConversationMemoryTest {
                 """{"last_view":"accounts","active_accounts":[{"name":"Дача","categories":["Еда","Транспорт"]}]}""",
             )
         for (create in listOf(false, true)) {
-            val definitions = tools + theseus.agent.expense.expenseDefinition(create)
-            val base = LlmRequest(listOf(system, question), definitions)
+            val definitions = tools + theseus.agent.expense.expenseDefinition()
+            val current = if (create) ChatMessage(Role.USER, "заведи дачу. я и Маша. я 1000 продукты") else question
+            val base = LlmRequest(listOf(system, current), definitions)
             val withSummary = base.copy(messages = listOf(system, summary, question))
             val withHistory =
                 base.copy(

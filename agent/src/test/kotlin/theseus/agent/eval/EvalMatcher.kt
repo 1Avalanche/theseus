@@ -129,7 +129,9 @@ internal class EvalMatcher(
                         wanted.size == actual.size && wanted.zip(actual).all { (e, a) -> matches(e, a) }
                     }
                 val noMutation = expected["no_mutation"] == JsonPrimitive(true)
-                callsMatch && (!noMutation || (!changed && calls.none { it.name in changing }))
+                val expectedReply = expected["reply_equals"]?.jsonPrimitive?.content
+                val replyMatches = expectedReply == null || response == expectedReply
+                callsMatch && replyMatches && (!noMutation || (!changed && calls.none { it.name in changing }))
             }
         val texts =
             theseus.agent.texts.Texts

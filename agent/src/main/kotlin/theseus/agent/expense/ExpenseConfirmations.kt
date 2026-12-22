@@ -67,11 +67,63 @@ internal class ExpenseConfirmations(
         )
     }
 
+    fun missingAmount(
+        intent: ExpenseIntent,
+        account: Long?,
+        source: Instant,
+    ): BotReply? {
+        val missing = intent.nextMissingAmount() ?: return null
+        val question = render.text("purchase_amount", "description" to (missing.description ?: render.text("unnamed_purchase")))
+        val pending = ExpenseLink(account, draft = intent, source = source.toString(), view = "draft", expected = "purchase_amount")
+        return cards.linked(BotReply(question), pending)
+    }
+
+    fun missingPayer(
+        intent: ExpenseIntent,
+        account: Long,
+        source: Instant,
+    ): BotReply? {
+        if (intent.action != "purchase") return null
+        val missing = intent.purchases.firstOrNull { it.payer.isNullOrBlank() } ?: return null
+        val question = render.text("purchase_payer", "description" to (missing.description ?: render.text("unnamed_purchase")))
+        val pending = ExpenseLink(account, draft = intent, source = source.toString(), view = "draft", expected = "purchase_payer")
+        return cards.linked(BotReply(question), pending)
+    }
+
+    suspend fun initial(
+        user: CoreUser,
+        key: String,
+        body: JsonObject,
+        prompt: String,
+        batch: InitialPurchases,
+    ): BotReply {
+        val account = body.number("account")
+        missingAmount(batch.intent, account, batch.source)?.let { return it }
+        val unknown = batch.unknownPayer()
+        return if (unknown != null) {
+            val draft = batch.intent.copy(names = batch.participants.names, ownerPosition = batch.participants.owner)
+            val link =
+                ExpenseLink(
+                    account,
+                    draft = draft,
+                    source = batch.source.toString(),
+                    view = "draft",
+                    expected = "add_payer",
+                    pendingPayer = unknown,
+                )
+            cards.linked(BotReply(render.text("add_payer", "name" to unknown)), link)
+        } else {
+            val request = JsonObject(body + ("initial_purchases" to batch.purchases(render.text("unnamed_purchase"))))
+            preview(user, key, request, prompt)
+        }
+    }
+
     @Suppress("CyclomaticComplexMethod") // Карточки строятся из разных вариантов предпросмотра.
     suspend fun preview(
         user: CoreUser,
         key: String,
         body: JsonObject,
+        prompt: String? = null,
     ): BotReply {
         val beforeWrite = read(user, JsonObject(body + ("preview" to JsonPrimitive(true))))
         val action = body.string("action")
@@ -85,21 +137,26 @@ internal class ExpenseConfirmations(
         val after = beforeWrite.rows("after")
         val bullet = render.confirmationPrompt(action, duplicate, body.string("name").orEmpty())
         val name = snapshot.obj("account").string("name").orEmpty()
-        val lines = mutableListOf(if (action == "purchase") render.text("account_heading", "name" to name) else name)
+        val lines = mutableListOf(prompt ?: if (action == "purchase") render.text("account_heading", "name" to name) else name)
         if (former != null) lines += render.text("before", "entry" to render.entry(snapshot, former))
         lines +=
             after.map {
                 val compact =
-                    action == "purchase" &&
+                    (action == "purchase" || prompt != null) &&
                         it.rows("shares").mapNotNull { share -> share.number("person") }.toSet() ==
                         ExpensePeople(snapshot).active().toSet()
                 val text = render.entry(snapshot, it, compact)
                 if (former == null) text else render.text("after", "entry" to text)
             }
         val total = beforeWrite.number("batch_total")
-        if (after.size > 1 && total != null) lines += render.text("batch_total", "amount" to money(total))
+        if (prompt != null) {
+            if (after.size != body.rows("initial_purchases").size || total == null) clarify("failed")
+            lines += render.text("initial_total", "amount" to money(total))
+        } else if (after.size > 1 && total != null) {
+            lines += render.text("batch_total", "amount" to money(total))
+        }
         if (action == "archive") lines += render.summary(snapshot, "brief")
-        if (action != "purchase" || duplicate) lines += bullet
+        if ((action != "purchase" && prompt == null) || duplicate) lines += bullet
         val confirmed =
             when {
                 duplicate -> JsonObject(body + ("force" to JsonPrimitive(true)))
