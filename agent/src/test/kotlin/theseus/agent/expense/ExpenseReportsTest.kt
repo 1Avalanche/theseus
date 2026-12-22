@@ -137,6 +137,60 @@ class ExpenseReportsTest {
     }
 
     @Test
+    fun `balance requires choosing which expenses to count before confirming participants`() =
+        runTest {
+            for (retroactive in listOf(false, true)) {
+                val store = InMemoryAgentStore()
+                val core = FixtureCore(balance = 35_000)
+                val raw = """{"action":"add_person","names":["Лена"]}"""
+                val question = flow(core, store).intent(user, "join", raw, null, now)
+                val choices = question.buttons.flatten()
+                assertEquals(listOf("Только новые", "С начала счёта"), choices.map { it.text })
+                assertTrue(question.text.contains("В счёте остались долги"))
+                assertTrue(core.commits.isEmpty())
+                val restarted = flow(core, store)
+                val preview =
+                    if (retroactive) {
+                        store.beginEvent(EventSnapshot(Incoming("join", user.chatId), user, null))
+                        store.finishWithParts("join", question)
+                        store.delivered("join")
+                        val dialogs = FakeDialogs()
+                        val session = dialogs.open(user.id, user.chatId, now)
+                        dialogs.append(session.id, user.id, "join", Role.ASSISTANT, question.text, now)
+                        val llm = FakeLlm()
+                        requireNotNull(handler(llm, restarted, dialogs).handleReply(user.chatId, "с начала счета", "policy")).also {
+                            assertTrue(llm.requests.isEmpty())
+                        }
+                    } else {
+                        restarted.callback(Incoming("policy", user.chatId, callback = choices.first().data), user)
+                    }
+                assertTrue(core.commits.isEmpty())
+                val accept = preview.buttons.flatten().single { it.text == "Сохранить" }
+                assertEquals(retroactive.toString(), core.requests.single { it.boolean("preview") }["include_previous_expenses"].toString())
+                assertEquals(retroactive, preview.text.contains("Пересчитаю доли"))
+                restarted.callback(Incoming("ok", user.chatId, callback = accept.data), user)
+                val saved = core.requests.single { it.string("confirmed_at") != null }
+                assertEquals(retroactive.toString(), saved["include_previous_expenses"].toString())
+                assertEquals(2L, saved.number("version"))
+                assertEquals(1, core.commits.size)
+            }
+        }
+
+    @Test
+    fun `settled account with purchases does not ask how to count old expenses`() =
+        runTest {
+            val core = FixtureCore()
+            val flow = flow(core, InMemoryAgentStore())
+            val raw = """{"action":"add_person","names":["Лена"]}"""
+            val card = flow.intent(user, "join", raw, null, now)
+            val accept = card.buttons.flatten().single { it.text == "Сохранить" }
+            assertTrue(core.commits.isEmpty())
+            flow.callback(Incoming("ok", user.chatId, callback = accept.data), user)
+            val saved = core.requests.single { it.string("confirmed_at") != null }
+            assertFalse(saved.boolean("include_previous_expenses"))
+        }
+
+    @Test
     fun `both preview and receipt edit the same saved purchase after restart`() =
         runTest {
             val store = InMemoryAgentStore()
@@ -295,7 +349,9 @@ class ExpenseReportsTest {
         expenses = flow,
     )
 
-    private inner class FixtureCore : SystemCore {
+    private inner class FixtureCore(
+        private val balance: Long = 0,
+    ) : SystemCore {
         val requests = mutableListOf<JsonObject>()
         val commits = mutableListOf<UUID>()
 
@@ -307,11 +363,25 @@ class ExpenseReportsTest {
         ): RestReply {
             val request = requireNotNull(body)
             requests += request
-            if (operationId != null) commits += operationId
-            val state = snapshot
+            val state =
+                JsonObject(
+                    snapshot + json("""{"balances":[{"person":10,"balance":$balance},{"person":12,"balance":${-balance}}]}"""),
+                )
+            if (operationId != null) {
+                commits += operationId
+                val receipt =
+                    when (request.string("action")) {
+                        "create" -> JsonObject(state + json("""{"applied":[91,92,93]}"""))
+                        "purchase" -> JsonObject(state + json("""{"applied":[91]}"""))
+                        "add_person" -> state
+                        else -> error("Неожиданная запись")
+                    }
+                return RestReply(200, receipt)
+            }
             val response =
                 when {
-                    request.boolean("preview") && request.string("action") == "create" ->
+                    request.string("action") == "create" -> {
+                        check(request.boolean("preview"))
                         json(
                             """{"snapshot":{"account":{"name":"Командировка"},"people":[
                             {"id":-1,"name":"Настя","active":true},{"id":-2,"name":"Витя","active":true},{"id":-3,"name":"Ира","active":true}]},
@@ -320,6 +390,7 @@ class ExpenseReportsTest {
                             {"kind":"purchase","description":"пиво","payer":-2,"total":320000},
                             {"kind":"purchase","description":"такси","payer":-3,"total":200500}]}""",
                         )
+                    }
                     request.string("action") == "purchase_entry" ->
                         json(
                             """{"id":91,"kind":"purchase","date":"2026-07-12","description":"Пляж","payer":12,"total":144000,
@@ -335,11 +406,6 @@ class ExpenseReportsTest {
                         ]}""",
                                 ),
                         )
-                    request.string("action") == "create" -> {
-                        requireNotNull(operationId)
-                        JsonObject(state + json("""{"applied":[91,92,93]}"""))
-                    }
-                    request.string("action") == "purchase" && operationId != null -> JsonObject(state + json("""{"applied":[91]}"""))
                     request.string("action") == "snapshot" ->
                         JsonObject(
                             state + json("""{"transfers":[{"from":10,"to":12,"kopecks":35000}]}"""),

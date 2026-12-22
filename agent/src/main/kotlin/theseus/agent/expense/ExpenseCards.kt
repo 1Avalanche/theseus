@@ -194,23 +194,7 @@ internal class ExpenseCards(
                 if (source != null && store.deliveredExpenseEvent(user, source) == null) {
                     null
                 } else {
-                    val link = expenseJson.decodeFromJsonElement(ExpenseLink.serializer(), payload)
-                    val token = link.confirmation ?: return link
-                    val applied =
-                        store.eventOperations("expense:$token").singleOrNull {
-                            it.first.eventKey == "expense:$token:apply" &&
-                                it.first.userId == user.id &&
-                                it.first.body.number("account") == link.account &&
-                                it.second?.status == STORED
-                        } ?: return link
-                    val result = requireNotNull(applied.second).body
-                    link.copy(
-                        account = result.obj("account").number("id") ?: link.account,
-                        entries = applied.first.body.appliedEntries(result),
-                        source = null,
-                        expected = null,
-                        view = "receipt",
-                    )
+                    store.appliedExpenseLink(user, expenseJson.decodeFromJsonElement(ExpenseLink.serializer(), payload))
                 }
             }
 
@@ -225,7 +209,29 @@ internal suspend fun AgentStore.expenseContext(
     val reply = event.reply ?: return null
     val key = replyParts(eventId, reply).map { it.operationKey }.distinct().singleOrNull() ?: return null
     val payload = expenseLinkPayload(key) ?: return null
-    return expenseJson.decodeFromString<ExpenseLink>(payload)
+    return appliedExpenseLink(user, expenseJson.decodeFromString<ExpenseLink>(payload))
+}
+
+private suspend fun AgentStore.appliedExpenseLink(
+    user: CoreUser,
+    link: ExpenseLink,
+): ExpenseLink {
+    val token = link.confirmation ?: return link
+    val applied =
+        eventOperations("expense:$token").singleOrNull {
+            it.first.eventKey == "expense:$token:apply" &&
+                it.first.userId == user.id &&
+                it.first.body.number("account") == link.account &&
+                it.second?.status == STORED
+        } ?: return link
+    val result = requireNotNull(applied.second).body
+    return link.copy(
+        account = result.obj("account").number("id") ?: link.account,
+        entries = applied.first.body.appliedEntries(result),
+        source = null,
+        expected = null,
+        view = "receipt",
+    )
 }
 
 private suspend fun AgentStore.deliveredExpenseEvent(

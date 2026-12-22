@@ -1,6 +1,8 @@
 package theseus.agent.expense
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
@@ -8,6 +10,35 @@ import kotlinx.serialization.json.put
 private val ownerSuffix = Regex("""(?iu)(.+?)\s*\(\s*я\s*\)""")
 private val ownerPrefix = Regex("""(?iu)я\s*\(\s*([^()]+?)\s*\)""")
 private val pronouns = setOf("я", "меня", "мне", "мной", "мною")
+
+@Serializable
+internal data class PendingParticipantAddition(
+    val request: JsonObject,
+    val prompt: String,
+)
+
+internal enum class ExpenseHistoryPolicy(
+    val textKey: String,
+    val includePreviousExpenses: Boolean,
+) {
+    FUTURE("future", false),
+    FROM_START("from_start", true),
+    ;
+
+    companion object {
+        fun parse(answer: String): ExpenseHistoryPolicy? =
+            when (answer.normalizedExpenseName().trimEnd('.', '!')) {
+                "только новые",
+                "с момента добавления",
+                "только с момента добавления",
+                "с момента его добавления",
+                "с этого момента",
+                -> FUTURE
+                "с начала счета", "с самого начала", "с начала", "все расходы", "с самого начала создания счета" -> FROM_START
+                else -> null
+            }
+    }
+}
 
 /** Распознаёт также старые записи, где пометка ведущего стала частью имени. */
 internal fun String.markedOwner(): String? =

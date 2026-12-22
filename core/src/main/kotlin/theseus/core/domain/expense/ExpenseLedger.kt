@@ -72,6 +72,25 @@ data class ExpenseLedger(
         require(repayments.all { it.fromId in participantIds && it.toId in participantIds })
     }
 
+    /** Включает новых участников во все действующие покупки, сохраняя исходные суммы оплаты. */
+    fun includeParticipantsInHistory(added: List<ExpenseParticipant>): ExpenseLedger {
+        require(added.isNotEmpty())
+        val recorded = purchases.filterNot { it.voided }
+        require(calculateBalances(recorded).any { it.balance != 0L })
+        val people = participants.associateBy { it.id }
+        val adjusted =
+            purchases.map { purchase ->
+                if (purchase.voided) {
+                    purchase
+                } else {
+                    val recipients = purchase.shares.map { people.getValue(it.participantId) } + added
+                    val amount = PurchaseAmount(purchase.totalKopecks, AmountBasis.TOTAL)
+                    purchase.copy(amount = amount, shares = allocateShares(amount, recipients))
+                }
+            }
+        return copy(participants = participants + added, purchases = adjusted)
+    }
+
     /** Считает четыре сводки по всем записям снимка, включая архивный счёт. */
     fun summarize(): ExpenseSummary {
         val recordedPurchases = purchases.filterNot { it.voided }

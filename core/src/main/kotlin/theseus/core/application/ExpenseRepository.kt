@@ -83,12 +83,13 @@ interface ExpenseRepository {
         name: String,
     ): ExpenseParticipant = addParticipants(ownerId, revision, listOf(name), null).single()
 
-    /** Вся группа добавляется за одну ревизию, позиция ведущего считается внутри группы. */
+    /** Вся группа и пересчёт прежних долей сохраняются за одну ревизию. Позиция ведущего считается внутри группы. */
     suspend fun addParticipants(
         ownerId: Long,
         revision: ExpenseRevision,
         names: List<String>,
         ownerPosition: Int?,
+        includePreviousExpenses: Boolean = false,
     ): List<ExpenseParticipant>
 
     suspend fun setParticipantActive(

@@ -13,9 +13,10 @@ internal fun ExpenseRequest.newLedger(
 ) = ExpenseLedger(ExpenseAccount(0, owner, requireNotNull(name), ZoneOffset.UTC, now), emptyList())
 
 internal fun ExpenseLedger.withProposedParticipants(request: ExpenseRequest): ExpenseLedger {
-    require(request.names.isNotEmpty())
+    val names = if (request.action == "add_person") request.names.ifEmpty { listOf(requireNotNull(request.name)) } else request.names
+    require(names.isNotEmpty())
     val added =
-        request.names.mapIndexed { index, name ->
+        names.mapIndexed { index, name ->
             ExpenseParticipant(-1L - index, name.trim(), participants.size + index)
         }
     val owner =
@@ -23,7 +24,9 @@ internal fun ExpenseLedger.withProposedParticipants(request: ExpenseRequest): Ex
             require(account.ownerParticipantId == null && it in added.indices)
             added[it].id
         }
-    return copy(account = account.copy(ownerParticipantId = owner ?: account.ownerParticipantId), participants = participants + added)
+    val proposed =
+        if (request.includePreviousExpenses) includeParticipantsInHistory(added) else copy(participants = participants + added)
+    return proposed.copy(account = account.copy(ownerParticipantId = owner ?: account.ownerParticipantId))
 }
 
 /** −1 соответствует первому новому участнику. Положительные ID относятся к прежнему составу. */

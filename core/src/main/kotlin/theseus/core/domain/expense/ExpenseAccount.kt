@@ -70,7 +70,7 @@ data class ExpenseShare(
     }
 }
 
-/** Доли сохранены для истории и остаются в силе при изменении состава счёта. */
+/** Сохранённые доли действуют до явного перерасчёта покупки или истории счёта. */
 data class ExpensePurchase(
     val id: Long,
     val date: LocalDate,

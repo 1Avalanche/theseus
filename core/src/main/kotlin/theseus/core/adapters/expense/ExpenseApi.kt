@@ -53,6 +53,7 @@ class ExpenseApi(
                     val owner = requireNotNull(call.parameters["owner"]?.toLongOrNull())
                     val raw = Json.parseToJsonElement(call.receiveText()).jsonObject
                     val request = Json.decodeFromJsonElement(ExpenseRequest.serializer(), raw)
+                    require("include_previous_expenses" !in raw || request.action == "add_person")
                     if (request.initialPurchases.isNotEmpty()) {
                         require(request.action in setOf("create", "add_person") && request.purchases.isEmpty())
                     }
@@ -174,7 +175,8 @@ class ExpenseApi(
                             put("pending", reviews?.pending(ledger.reviewRef()) == true)
                         }
                     "purchase_entry", "repayment_entry" -> existingEntry(ledger, request)
-                    else -> if (request.initialPurchases.isEmpty()) preview(ledger, request) else previewInitial(ledger, request)
+                    "add_person" -> previewAddition(ledger, request)
+                    else -> preview(ledger, request)
                 }
             }
         }
@@ -212,7 +214,9 @@ class ExpenseApi(
         val account = ledger.account
         val cursor = request.cursor?.let(::decode)
         require(cursor == null || (cursor.owner == account.ownerId && cursor.account == account.id && cursor.filter == request.filter))
-        if (cursor != null && cursor.version != account.version) throw DomainException(ErrorCode.CONFIRMATION_STALE)
+        if (cursor != null && (cursor.version != account.version || !cursor.ascending)) {
+            throw DomainException(ErrorCode.CONFIRMATION_STALE)
+        }
         val position = cursor?.let { JournalPosition(LocalDate.parse(it.date), it.id, it.kind) }
         val page = service.journal(ledger, request.filter.domain(), position, request.limit)
         return buildJsonObject {
@@ -224,7 +228,18 @@ class ExpenseApi(
             put(
                 "cursor",
                 page.next?.let {
-                    encode(ExpenseCursor(account.ownerId, account.id, account.version, request.filter, it.date.toString(), it.id, it.kind))
+                    encode(
+                        ExpenseCursor(
+                            account.ownerId,
+                            account.id,
+                            account.version,
+                            request.filter,
+                            it.date.toString(),
+                            it.id,
+                            it.kind,
+                            ascending = true,
+                        ),
+                    )
                 },
             )
         }
@@ -261,6 +276,16 @@ class ExpenseApi(
         val version = if (request.action == "create") ledger.account.version else request.version
         val purchase = request.copy(action = "purchase", version = version, purchases = request.initialPurchases)
         return preview(ledger.withProposedParticipants(request), purchase)
+    }
+
+    private fun previewAddition(
+        ledger: ExpenseLedger,
+        request: ExpenseRequest,
+    ): JsonObject {
+        if (request.version != ledger.account.version) throw DomainException(ErrorCode.CONFIRMATION_STALE)
+        if (!ledger.account.isActive) throw DomainException(ErrorCode.INVALID_STATE)
+        if (request.initialPurchases.isNotEmpty()) return previewInitial(ledger, request)
+        return preview(ledger.withProposedParticipants(request), request)
     }
 
     private fun preview(
@@ -351,6 +376,7 @@ class ExpenseApi(
                         revision,
                         request.names.ifEmpty { listOf(requireNotNull(request.name)) },
                         request.ownerPosition,
+                        request.includePreviousExpenses,
                     )
                 return withInitialPurchases(owner, service.find(owner, revision.accountId), added, request)
             }
@@ -459,6 +485,7 @@ private data class ExpenseCursor(
     val date: String,
     val id: Long,
     val kind: String,
+    val ascending: Boolean = false,
 )
 
 private fun encode(cursor: ExpenseCursor): String =

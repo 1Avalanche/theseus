@@ -111,7 +111,7 @@ internal fun ToolCall.normalizedExpense(
     val draft = expenseIntent() ?: clarify("details")
     val updated = if (draft.action == "create") draft.withSpeaker(text, profile) else draft
     updated.requireNonNegativePurchaseAmounts(text)
-    if (updated.incomplete(text)) clarify("details")
+    if (updated.incomplete(text)) clarify(if (updated.action == "edit_purchase") "edit_changes" else "purchase_details")
     if (updated.needsSplitEvidence(text)) clarify("split")
     val resolved =
         when (updated.action) {

@@ -128,13 +128,20 @@ class ExposedExpenseRepository(
         revision: ExpenseRevision,
         names: List<String>,
         ownerPosition: Int?,
+        includePreviousExpenses: Boolean,
     ): List<ExpenseParticipant> =
         withAccount(ownerId, revision) { account ->
             validate(names.isNotEmpty() && names.none { it.isBlank() })
             validate(ownerPosition == null || (ownerPosition in names.indices && account.ownerParticipantId == null))
+            val before = if (includePreviousExpenses) ledger(account) else null
             val nextPosition = (participants(account.id).lastOrNull()?.position ?: -1) + 1
             ensureRoom(names.size <= MAX_EXPENSE_PARTICIPANTS - nextPosition, MAX_EXPENSE_PARTICIPANTS)
             val added = names.mapIndexed { index, name -> insertParticipant(account.id, name, nextPosition + index) }
+            before
+                ?.includeParticipantsInHistory(added)
+                ?.purchases
+                ?.filterNot { it.voided }
+                ?.forEach { replacePurchase(account, it, replaceShares = true) }
             if (ownerPosition != null) {
                 update(
                     "update expense_accounts set owner_participant_id=? where user_id=? and id=?",

@@ -149,6 +149,7 @@ internal data class ExpenseLink(
     val expected: String? = null,
     val confirmation: String? = null,
     val pendingPayer: String? = null,
+    val participantAddition: PendingParticipantAddition? = null,
 ) {
     fun isFresh(now: Instant): Boolean = source?.let { Instant.parse(it).plus(java.time.Duration.ofHours(1)).isAfter(now) } == true
 }
@@ -329,12 +330,15 @@ internal class ExpenseDrafts(
     ): JsonObject {
         if (item.unequal) throw ExpenseClarification("unequal")
         val date = item.date?.let(::date) ?: before?.string("date") ?: day.toString()
+        val description = item.description?.takeIf { it.isNotBlank() } ?: before?.string("description") ?: clarify("purchase_description")
+        val payer = item.payer?.takeIf { it.isNotBlank() }?.let(people::id) ?: before?.number("payer") ?: clarify("purchase_who_paid")
+        val amount = item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: clarify("purchase_how_much")
         val split = split(item, before, date)
         return buildJsonObject {
-            put("description", item.description ?: before?.string("description") ?: missing())
+            put("description", description)
             put("date", date)
-            put("payer", item.payer?.let(people::id) ?: before?.number("payer") ?: missing())
-            put("kopecks", item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing())
+            put("payer", payer)
+            put("kopecks", amount)
             put("per_participant", item.perParticipant ?: (before?.boolean("per_participant") == true))
             put("people", kotlinx.serialization.json.JsonArray(split.map(::JsonPrimitive)))
             put("category", before?.number("category"))
@@ -347,9 +351,14 @@ internal class ExpenseDrafts(
     ): JsonObject =
         buildJsonObject {
             put("date", item.date?.let(::date) ?: before?.string("date") ?: day.toString())
-            put("from", item.from?.let(people::id) ?: before?.number("from") ?: missing())
-            put("to", item.to?.let(people::id) ?: before?.number("to") ?: missing())
-            val kopecks = item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing()
+            put("from", item.from?.takeIf { it.isNotBlank() }?.let(people::id) ?: before?.number("from") ?: clarify("repayment_from"))
+            put("to", item.to?.takeIf { it.isNotBlank() }?.let(people::id) ?: before?.number("to") ?: clarify("repayment_to"))
+            val kopecks =
+                item.amount
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { expenseKopecks(it, item.currency) }
+                    ?: before?.number("kopecks")
+                    ?: clarify("repayment_how_much")
             if (kopecks == 0L) clarify("repayment_amount")
             put("kopecks", kopecks)
         }
@@ -398,6 +407,4 @@ internal class ExpenseDrafts(
         if (selected.toSet() != active - excluded.toSet()) clarify("split")
         return selected
     }
-
-    private fun missing(): Nothing = throw ExpenseClarification("details")
 }
