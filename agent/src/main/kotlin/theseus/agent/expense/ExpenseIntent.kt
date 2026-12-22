@@ -256,14 +256,16 @@ internal fun ExpenseLink.context(
             }
             draft?.let { put("pending", Json.encodeToJsonElement(ExpenseIntent.serializer(), it)) }
         }
-    val key =
-        when {
-            !quoted -> "context.expense_recent"
-            account != null -> "context.expense_bound_reply"
-            else -> "context.expense_reply"
-        }
-    return texts.get(key, mapOf("view" to data.toString()))
+    return texts.get(contextKey(quoted), mapOf("view" to data.toString()))
 }
+
+private fun ExpenseLink.contextKey(quoted: Boolean): String =
+    when {
+        !quoted -> "context.expense_recent"
+        account != null && entries.size == 1 -> "context.expense_entry_reply"
+        account != null -> "context.expense_bound_reply"
+        else -> "context.expense_reply"
+    }
 
 internal fun String.normalizedExpenseName() = trim().lowercase(Locale.ROOT).replace('ё', 'е')
 

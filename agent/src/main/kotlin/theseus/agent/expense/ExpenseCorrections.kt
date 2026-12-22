@@ -10,14 +10,24 @@ import theseus.agent.system.AgentStore
 private const val RUBLES = """(?:\s*(?:₽|р\.?|руб(?:\.|ля|лей|ль)?))?"""
 private const val SUM = """\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?"""
 private const val CHANGE = """(?:измени|исправь|поправь)"""
+private const val CHANGE_PREFIX = """(?:$CHANGE\s*[:,]?\s*)?"""
+private const val AMOUNT_CUE = """(?:сумм[ау]\s+(?:должна\s+быть\s+|на\s+)?|должно\s+быть\s+|на\s+)"""
 private const val NUMBER = """(?:№\s*)?([1-9]\d{0,8})"""
 private const val ENTRY = """(операци[юя]|покупк[уя]|запис[ьи]|возврат|пункт)"""
 private val numberedAmountChange =
     Regex("""(?iuU)^\s*$CHANGE\s+(?:$NUMBER\s*$ENTRY|$ENTRY\s+$NUMBER)\s*[:\-–—,]?\s*(.+)$""")
-private val replaceAmount =
-    Regex("""(?iuU)^\s*(?:$CHANGE\s*[:,]?\s*)?(?:должно\s+быть\s+)?не\s+($SUM)$RUBLES\s*,?\s*а\s+($SUM)$RUBLES[.!]?\s*$""")
+private val oldAmountFirst =
+    Regex(
+        """(?iuU)^\s*$CHANGE_PREFIX(?:должно\s+быть\s+)?не\s+(?<previous>$SUM)$RUBLES""" +
+            """\s*,?\s*а\s+(?<amount>$SUM)$RUBLES[.!]?\s*$""",
+    )
+private val newAmountFirst =
+    Regex(
+        """(?iuU)^\s*$CHANGE_PREFIX(?:$AMOUNT_CUE)?(?<amount>$SUM)$RUBLES""" +
+            """(?:\s*,\s*|\s+)(?:(?:а\s+)?не|вместо)\s+(?<previous>$SUM)$RUBLES[.!]?\s*$""",
+    )
 private val setAmount =
-    Regex("""(?iuU)^\s*(?:$CHANGE\s*[:,]?\s*)?сумм[ау]\s+(?:должна\s+быть\s+|на\s+)?($SUM)$RUBLES[.!]?\s*$""")
+    Regex("""(?iuU)^\s*$CHANGE_PREFIX$AMOUNT_CUE($SUM)$RUBLES[.!]?\s*$""")
 
 internal data class ExpenseAmountChange(
     val number: Int?,
@@ -47,9 +57,9 @@ internal data class ExpenseAmountChange(
                     else -> null
                 }
             val tail = numbered?.groups?.get(5)?.value ?: text
-            val replacement = replaceAmount.matchEntire(tail)
-            val amount = replacement?.groupValues?.get(2) ?: setAmount.matchEntire(tail)?.groupValues?.get(1) ?: return null
-            return ExpenseAmountChange(number, kind, replacement?.groupValues?.get(1), amount)
+            val replacement = oldAmountFirst.matchEntire(tail) ?: newAmountFirst.matchEntire(tail)
+            val amount = replacement?.groups?.get("amount")?.value ?: setAmount.matchEntire(tail)?.groupValues?.get(1) ?: return null
+            return ExpenseAmountChange(number, kind, replacement?.groups?.get("previous")?.value, amount)
         }
     }
 }
