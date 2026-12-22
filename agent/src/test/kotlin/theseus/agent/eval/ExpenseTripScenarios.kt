@@ -17,14 +17,14 @@ internal suspend fun TripDialogue.businessTrip() {
 internal suspend fun TripDialogue.countryHouse() {
     save("заведи дачу. я и Маша. я 1000 продукты")
     ledger("Дача", 1000, 1)
-    save("к нам еще Саша присоединился, добавь его в счет. он вчера 2100 за шашлык отдал")
+    save("к нам еще Саша присоединился, добавь его в счет. он вчера 2100 за шашлык отдал", history = "Только новые")
     val afterJoin = ledger("Дача", 3100, 2)
     afterJoin.shares(1200, 1200, 700)
     val barbecue = afterJoin.purchases.singleOrNull { it.totalKopecks == 210000L }
     tripCheck(barbecue?.date.toString() == "2026-12-20", "Шашлык должен быть записан за вчера.")
     val question = say("еще добавь Олю, она купила уголь и 800 отдала за овощи")
     tripCheck(question.reply.text.contains("уголь", ignoreCase = true) && "?" in question.reply.text, "Ожидался вопрос о цене угля.")
-    save("400")
+    save("400", history = "Только новые")
     ledger("Дача", 4300, 4).shares(1500, 1500, 1000, 300)
 }
 

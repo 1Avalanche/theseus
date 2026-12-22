@@ -231,7 +231,12 @@ internal class TripDialogue(
     suspend fun save(
         text: String,
         reply: TripMessage? = null,
-    ): TripMessage = click(say(text, reply), "Сохранить")
+        history: String? = null,
+    ): TripMessage {
+        val answer = say(text, reply)
+        val card = if (history == null) answer else click(answer, history)
+        return click(card, "Сохранить")
+    }
 
     private suspend fun turn(
         input: Incoming,

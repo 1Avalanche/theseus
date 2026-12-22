@@ -97,25 +97,78 @@ internal class ExpenseConfirmations(
         prompt: String,
         batch: InitialPurchases,
     ): BotReply {
-        val account = body.number("account")
-        missingAmount(batch.intent, account, batch.source)?.let { return it }
-        val unknown = batch.unknownPayer()
-        return if (unknown != null) {
-            val draft = batch.intent.copy(names = batch.participants.names, ownerPosition = batch.participants.owner)
-            val link =
-                ExpenseLink(
-                    account,
-                    draft = draft,
-                    source = batch.source.toString(),
-                    view = "draft",
-                    expected = "add_payer",
-                    pendingPayer = unknown,
+        initialClarification(batch, body.number("account"))?.let { return it }
+        return preview(user, key, withInitialPurchases(body, batch), prompt)
+    }
+
+    fun withInitialPurchases(
+        body: JsonObject,
+        batch: InitialPurchases,
+    ): JsonObject = JsonObject(body + ("initial_purchases" to batch.purchases(render.text("unnamed_purchase"))))
+
+    fun initialClarification(
+        batch: InitialPurchases,
+        account: Long?,
+    ): BotReply? =
+        missingAmount(batch.intent, account, batch.source)
+            ?: batch.unknownPayer()?.let { unknown ->
+                val draft = batch.intent.copy(names = batch.participants.names, ownerPosition = batch.participants.owner)
+                val link =
+                    ExpenseLink(
+                        account,
+                        draft = draft,
+                        source = batch.source.toString(),
+                        view = "draft",
+                        expected = "add_payer",
+                        pendingPayer = unknown,
+                    )
+                cards.linked(BotReply(render.text("add_payer", "name" to unknown)), link)
+            }
+
+    suspend fun askParticipantPolicy(
+        user: CoreUser,
+        key: String,
+        addition: PendingParticipantAddition,
+    ): BotReply {
+        val issued = clock.instant()
+        val encoded = Json.encodeToJsonElement(PendingParticipantAddition.serializer(), addition)
+        val choices =
+            ExpenseHistoryPolicy.entries.map { policy ->
+                val body =
+                    buildJsonObject {
+                        put("addition", encoded)
+                        put("include_previous_expenses", policy.includePreviousExpenses)
+                    }
+                cards.button(
+                    user,
+                    "$key:history:${policy.textKey}",
+                    render.text("button.history.${policy.textKey}"),
+                    "participant_policy",
+                    body,
+                    issued,
                 )
-            cards.linked(BotReply(render.text("add_payer", "name" to unknown)), link)
-        } else {
-            val request = JsonObject(body + ("initial_purchases" to batch.purchases(render.text("unnamed_purchase"))))
-            preview(user, key, request, prompt)
-        }
+            }
+        val question = addition.prompt + "\n" + render.text("participant_history")
+        val link =
+            ExpenseLink(
+                account = addition.request.number("account"),
+                source = issued.toString(),
+                view = "draft",
+                expected = "participant_history",
+                participantAddition = addition,
+            )
+        return cards.linked(BotReply(question, listOf(choices)), link)
+    }
+
+    suspend fun participantAddition(
+        user: CoreUser,
+        key: String,
+        addition: PendingParticipantAddition,
+        policy: ExpenseHistoryPolicy,
+    ): BotReply {
+        val body = JsonObject(addition.request + ("include_previous_expenses" to JsonPrimitive(policy.includePreviousExpenses)))
+        val prompt = addition.prompt + "\n" + render.text("participant_history.${policy.textKey}")
+        return preview(user, key, body, prompt)
     }
 
     @Suppress("CyclomaticComplexMethod") // Карточки строятся из разных вариантов предпросмотра.
@@ -149,7 +202,7 @@ internal class ExpenseConfirmations(
                 if (former == null) text else render.text("after", "entry" to text)
             }
         val total = beforeWrite.number("batch_total")
-        if (prompt != null) {
+        if (prompt != null && body.rows("initial_purchases").isNotEmpty()) {
             if (after.size != body.rows("initial_purchases").size || total == null) clarify("failed")
             lines += render.text("initial_total", "amount" to money(total))
         } else if (after.size > 1 && total != null) {

@@ -7,6 +7,53 @@ import theseus.agent.core.CoreUser
 import theseus.agent.llm.ToolCall
 import theseus.agent.system.AgentStore
 
+private const val RUBLES = """(?:\s*(?:₽|р\.?|руб(?:\.|ля|лей|ль)?))?"""
+private const val SUM = """\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?"""
+private const val CHANGE = """(?:измени|исправь|поправь)"""
+private const val NUMBER = """(?:№\s*)?([1-9]\d{0,8})"""
+private const val ENTRY = """(операци[юя]|покупк[уя]|запис[ьи]|возврат|пункт)"""
+private val numberedAmountChange =
+    Regex("""(?iuU)^\s*$CHANGE\s+(?:$NUMBER\s*$ENTRY|$ENTRY\s+$NUMBER)\s*[:\-–—,]?\s*(.+)$""")
+private val replaceAmount =
+    Regex("""(?iuU)^\s*(?:$CHANGE\s*[:,]?\s*)?(?:должно\s+быть\s+)?не\s+($SUM)$RUBLES\s*,?\s*а\s+($SUM)$RUBLES[.!]?\s*$""")
+private val setAmount =
+    Regex("""(?iuU)^\s*(?:$CHANGE\s*[:,]?\s*)?сумм[ау]\s+(?:должна\s+быть\s+|на\s+)?($SUM)$RUBLES[.!]?\s*$""")
+
+internal data class ExpenseAmountChange(
+    val number: Int?,
+    val kind: String?,
+    val previous: String?,
+    val amount: String,
+) {
+    fun target(link: ExpenseLink): EntryLink? {
+        val entry =
+            when {
+                number == null -> link.entries.singleOrNull()
+                link.view == "journal" || link.view == "report" && link.entries.any { it.description != null } ->
+                    link.entries.getOrNull(number - 1)
+                else -> null
+            }
+        return entry?.takeIf { kind == null || it.kind == kind }
+    }
+
+    companion object {
+        fun parse(text: String): ExpenseAmountChange? {
+            val numbered = numberedAmountChange.matchEntire(text)
+            val number = (numbered?.groups?.get(1) ?: numbered?.groups?.get(4))?.value?.toInt()
+            val kind =
+                when ((numbered?.groups?.get(2) ?: numbered?.groups?.get(3))?.value?.lowercase(java.util.Locale.ROOT)) {
+                    "покупку", "покупка" -> "purchase"
+                    "возврат" -> "repayment"
+                    else -> null
+                }
+            val tail = numbered?.groups?.get(5)?.value ?: text
+            val replacement = replaceAmount.matchEntire(tail)
+            val amount = replacement?.groupValues?.get(2) ?: setAmount.matchEntire(tail)?.groupValues?.get(1) ?: return null
+            return ExpenseAmountChange(number, kind, replacement?.groupValues?.get(1), amount)
+        }
+    }
+}
+
 /** Для текстовой правки ищем название только среди строк доставленного отчёта. */
 internal fun ExpenseIntent.withEditTarget(
     text: String,

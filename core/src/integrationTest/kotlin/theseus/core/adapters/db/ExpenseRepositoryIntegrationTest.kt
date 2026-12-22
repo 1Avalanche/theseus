@@ -59,6 +59,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.util.Base64
 import java.util.UUID
 
 @Testcontainers(disabledWithoutDocker = true)
@@ -472,10 +473,103 @@ class ExpenseRepositoryIntegrationTest {
             assertEquals(409, send(add, UUID.randomUUID()).first)
             val updated = ledger(owner.id, id)
             assertEquals(4, updated.purchases.size)
+            assertEquals(state.purchases, updated.purchases.filter { it.description != "ужин" })
             assertEquals(
                 updated.participants.single { it.name == "Саша" }.id,
                 updated.purchases.single { it.description == "ужин" }.payerId,
             )
+
+            val journal = """{"action":"journal","account":$id,"limit":2"""
+            val first = send("$journal}").second
+            val cursor = first.getValue("cursor")
+            val next = send("""$journal,"cursor":$cursor}""").second
+            val visibleNames =
+                (first.getValue("entries").jsonArray + next.getValue("entries").jsonArray).map {
+                    it.jsonObject
+                        .getValue("description")
+                        .jsonPrimitive.content
+                }
+            assertEquals(listOf("уборка", "пиво", "такси", "ужин"), visibleNames)
+            assertEquals("null", next.getValue("cursor").toString())
+            val cursorData = Base64.getUrlDecoder().decode(cursor.jsonPrimitive.content).decodeToString()
+            val oldData = JsonObject(Json.parseToJsonElement(cursorData).jsonObject - "ascending")
+            val oldCursor = Base64.getUrlEncoder().withoutPadding().encodeToString(oldData.toString().encodeToByteArray())
+            val stale = send("""$journal,"cursor":"$oldCursor"}""")
+            assertEquals(409, stale.first)
+            assertEquals(
+                "confirmation_stale",
+                stale.second
+                    .getValue("error")
+                    .jsonObject
+                    .getValue("code")
+                    .jsonPrimitive.content,
+            )
+        }
+
+    @Test
+    fun `retroactive membership preview and commit preserve totals and retry does not resplit`() =
+        testApplication {
+            val owner = owner(8978)
+            val clock = Clock.fixed(now, ZoneOffset.UTC)
+            val api = ExpenseApi(ExpenseService(expenses, clock), DatabaseOperations(db), clock)
+            application { routing { api.install(this) } }
+
+            suspend fun send(
+                body: String,
+                key: UUID? = null,
+            ): Pair<Int, JsonObject> {
+                val response =
+                    client.post("/internal/v1/expenses/${owner.id}") {
+                        contentType(ContentType.Application.Json)
+                        key?.let { header("Idempotency-Key", it.toString()) }
+                        setBody(body)
+                    }
+                return response.status.value to Json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }
+
+            val created = create(owner.id)
+            val id = created.account.id
+            val drafts =
+                listOf(
+                    purchase(created, 100_001),
+                    purchase(created, 40_000).copy(date = date.minusDays(1), amount = PurchaseAmount(40_000, AmountBasis.PER_PARTICIPANT)),
+                )
+            expenses.addPurchases(owner.id, created.account.revision(), drafts)
+            val before = ledger(owner.id, id)
+            val command =
+                """{"action":"add_person","account":$id,"version":${before.account.version},"names":["Лена"],
+                    "include_previous_expenses":true"""
+            val preview = send("""$command,"preview":true}""")
+            assertEquals(200, preview.first)
+            val previewed = preview.second.getValue("snapshot").jsonObject
+            assertEquals("220001", previewed.getValue("total").jsonPrimitive.content)
+            val proposedBalance =
+                previewed
+                    .getValue("balances")
+                    .jsonArray
+                    .last()
+                    .jsonObject
+            assertEquals("-55000", proposedBalance.getValue("balance").jsonPrimitive.content)
+            assertEquals(before, ledger(owner.id, id))
+
+            val initial =
+                """{"date":"$date","description":"ужин","payer":-1,"kopecks":20000,"people":[-1,${before.participants[0].id}]}"""
+            val body = """$command,"confirmed_at":"$now","initial_purchases":[$initial]}"""
+            assertEquals(400, send(body.replace(":-1", ":-2"), UUID.randomUUID()).first)
+            assertEquals(before, ledger(owner.id, id))
+            val key = UUID.randomUUID()
+            val saved = send(body, key)
+            assertEquals(200, saved.first)
+            assertEquals(saved, send(body, key))
+            assertEquals(409, send(body, UUID.randomUUID()).first)
+            val updated = ledger(owner.id, id)
+            val member = updated.participants.single { it.name == "Лена" }
+            val history = updated.purchases.filter { it.description != "ужин" }
+            assertEquals(before.purchases.map { it.totalKopecks }, history.map { it.totalKopecks })
+            assertEquals(before.purchases.map { it.payerId }, history.map { it.payerId })
+            assertTrue(history.all { it.shares.size == 4 && it.shares.any { share -> share.participantId == member.id } })
+            assertEquals(member.id, updated.purchases.single { it.description == "ужин" }.payerId)
+            assertEquals(240_001L, updated.summarize().purchases.kopecks)
         }
 
     @Test

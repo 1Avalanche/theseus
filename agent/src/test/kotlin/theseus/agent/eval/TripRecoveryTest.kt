@@ -60,7 +60,8 @@ class TripRecoveryTest {
         assertEquals("true", trip.assessment["automatic_pass"].toString(), trip.transcript)
         assertTrue(client.requests.isEmpty())
         val turns = Files.readAllLines(results.resolve("turns.jsonl"))
-        assertEquals(7, turns.size)
+        assertEquals(9, turns.size)
+        assertEquals(2, turns.count { "[Только новые]" in it })
         assertTrue("430000" in turns.last())
     }
 

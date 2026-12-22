@@ -115,6 +115,34 @@ class ExpenseLedgerTest {
     }
 
     @Test
+    fun `new participants share each historical purchase without increasing its paid amount`() {
+        val newcomer = ExpenseParticipant(99, "Лена", 3)
+        val repayment = ExpenseRepayment(1, firstDay, sasha.id, masha.id, 10_000)
+        val cancelled = purchase(5, 1_000, masha, listOf(masha)).copy(voided = true)
+        val original = dacha().let { it.copy(purchases = it.purchases + cancelled, repayments = listOf(repayment)) }
+        val updated = original.includeParticipantsInHistory(listOf(newcomer))
+        val beach = updated.purchases.single { it.id == 4L }
+        assertEquals(
+            listOf(ExpenseShare(masha.id, 33_334), ExpenseShare(anya.id, 33_333), ExpenseShare(newcomer.id, 33_333)),
+            beach.shares,
+        )
+        assertEquals(PurchaseAmount(100_000, AmountBasis.TOTAL), beach.amount)
+        assertEquals(original.purchases.map { it.payerId }, updated.purchases.map { it.payerId })
+        assertEquals(original.purchases.map { it.totalKopecks }, updated.purchases.map { it.totalKopecks })
+        assertEquals(listOf(repayment), updated.repayments)
+        assertEquals(cancelled, updated.purchases.last())
+        assertTrue(updated.purchases.filterNot { it.voided }.all { row -> row.shares.any { it.participantId == newcomer.id } })
+    }
+
+    @Test
+    fun `rejects retroactive distribution when all balances are settled`() {
+        val paid = purchase(1, 200, masha, listOf(masha, anya))
+        val settled = ExpenseRepayment(1, firstDay, anya.id, masha.id, 100)
+        val ledger = emptyLedger.copy(purchases = listOf(paid), repayments = listOf(settled))
+        assertThrows<IllegalArgumentException> { ledger.includeParticipantsInHistory(listOf(ExpenseParticipant(99, "Лена", 3))) }
+    }
+
+    @Test
     fun `sorts equal categories by name and id and moves a backdated purchase between days`() {
         val otherFood = food.copy(id = 9)
         val entries =

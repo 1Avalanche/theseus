@@ -685,13 +685,22 @@ class MessageHandler(
             when (call.name) {
                 "create_reminder" -> topics.continuation == null && !reminderCreation
                 in TARGET_CHANGES -> !reminderChange
-                EXPENSE_TOOL ->
-                    !expenseChange &&
-                        expenses?.intentTool?.approvedAction(call) !in EXPENSE_UNRESTRICTED &&
-                        expenses?.intentTool?.groundedPreview(call, question) != true
+                EXPENSE_TOOL -> !expenseChange && !groundedExpenseRequest(call, context, question)
                 else -> false
             }
         }
+    }
+
+    private fun groundedExpenseRequest(
+        call: ToolCall,
+        context: ToolContext,
+        question: String,
+    ): Boolean {
+        val flow = expenses ?: return false
+        return flow.intentTool.approvedAction(call) in EXPENSE_UNRESTRICTED ||
+            flow.intentTool.groundedPreview(call, question) ||
+            context.topics.current == null &&
+            flow.editsRecentEntry(call, question, context.recentExpense)
     }
 
     private fun replyConflict(reference: ReplyReference): BotReply {

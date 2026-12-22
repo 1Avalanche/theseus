@@ -125,7 +125,7 @@ class ExpenseService(
     fun journal(
         ledger: ExpenseLedger,
         filter: ExpenseFilter,
-        before: JournalPosition?,
+        after: JournalPosition?,
         limit: Int,
     ): ExpensePage {
         require(limit in 1..MAX_PAGE)
@@ -141,7 +141,7 @@ class ExpenseService(
         val candidates =
             entries
                 .asSequence()
-                .filter { before == null || journalOrder.compare(it.position, before) > 0 }
+                .filter { after == null || journalOrder.compare(it.position, after) > 0 }
                 .take(limit + 1)
                 .toList()
         return ExpensePage(
@@ -190,7 +190,7 @@ class ExpenseService(
     }
 }
 
-private val journalOrder = compareByDescending<JournalPosition> { it.date }.thenByDescending { it.id }.thenBy { it.kind }
+private val journalOrder = compareBy<JournalPosition> { it.date }.thenBy { it.id }.thenBy { it.kind }
 private val spaces = Regex("\\s+")
 
 private fun normalized(text: String) =
