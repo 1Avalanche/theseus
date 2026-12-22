@@ -95,20 +95,20 @@ class ConversationMemory(
         if (old.isNotEmpty()) {
             val input = mutableListOf(ChatMessage(Role.SYSTEM, Texts.resourceText("prompts/summary.md")))
             summary?.let { input += ChatMessage(Role.USER, it) }
-            val included =
-                old.takeWhile { entry ->
-                    val request = LlmRequest(input + entry.message(), emptyList(), SUMMARY_LIMIT, "summary")
-                    if (!ContextBudget.fits(request, SUMMARY_INPUT_LIMIT)) {
-                        false
-                    } else {
-                        input += entry.message()
-                        true
-                    }
+            val pairs =
+                old.windowed(2).filter { (user, reply) ->
+                    user.role == Role.USER && reply.role == Role.ASSISTANT && user.eventId == reply.eventId
                 }
-            if (included.isNotEmpty()) {
+            val included =
+                pairs.takeWhile { pair ->
+                    val messages = pair.map { it.message() }
+                    val request = LlmRequest(input + messages, emptyList(), SUMMARY_LIMIT, "summary")
+                    ContextBudget.fits(request, SUMMARY_INPUT_LIMIT).also { fits -> if (fits) input += messages }
+                }
+            if (included.size >= MIN_SUMMARY_PAIRS) {
                 complete(LlmRequest(input, emptyList(), SUMMARY_LIMIT, "summary"))?.takeIf { it.isNotBlank() }?.let {
                     summary = ContextBudget.take(it, SUMMARY_LIMIT)
-                    store.summarize(session.id, requireNotNull(summary), included.last().id)
+                    store.summarize(session.id, requireNotNull(summary), included.last().last().id)
                 }
             }
         }
@@ -118,6 +118,7 @@ class ConversationMemory(
     }
 
     companion object {
+        private const val MIN_SUMMARY_PAIRS = 3
         const val SUMMARY_LIMIT = 1000
         private const val SUMMARY_INPUT_LIMIT = 15000 // Ещё 1000 — резерв динамического профиля.
     }

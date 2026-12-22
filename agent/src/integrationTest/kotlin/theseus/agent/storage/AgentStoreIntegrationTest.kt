@@ -49,6 +49,13 @@ import java.util.UUID
 @Testcontainers(disabledWithoutDocker = true)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AgentStoreIntegrationTest {
+    @Test fun `expense amount continues after restarting the journal`() =
+        runBlocking {
+            val scenario = ExpenseAmountScenario(clock)
+            store(pool()).use { scenario.start(it) }
+            store(pool()).use { scenario.resume(it) }
+        }
+
     @Test fun `expense screen survives restart beside reminder references and is erased with the owner`() =
         runTest {
             val now = clock.instant()

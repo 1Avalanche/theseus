@@ -15,6 +15,9 @@ import theseus.agent.core.ToolResult
 import theseus.agent.core.ToolSpec
 import theseus.agent.dialog.DialogEntry
 import theseus.agent.dialog.ReminderReplyTarget
+import theseus.agent.expense.ExpenseCards
+import theseus.agent.expense.ExpenseRender
+import theseus.agent.expense.ExpenseReports
 import theseus.agent.llm.LlmClient
 import theseus.agent.llm.Role
 import theseus.agent.pipeline.FakeDialogs
@@ -194,8 +197,27 @@ internal class EvalHarness(
                 clock.instant(),
             )
         }
-        val system = SystemCore { _, _, _, _ -> RestReply(200, reply ?: JsonObject(emptyMap())) }
-        return handler(llm, InMemoryAgentStore(), dialogs, system)
+        val store = InMemoryAgentStore()
+        val expenseReport = reply?.get("source")?.jsonPrimitive?.content == "expense_report"
+        if (expenseReport) {
+            val render = ExpenseRender(Texts.load("expense/texts.properties"))
+            val cards = ExpenseCards(store, render)
+            val report = ExpenseReports(cards, render, clock).report(vacationSnapshot(), 13)
+            cards.sent(1, 1, 1, report.parts.single().operationKey, null)
+        }
+        val system =
+            SystemCore { _, _, _, _ ->
+                RestReply(
+                    200,
+                    if (expenseReport) {
+                        JsonObject(emptyMap())
+                    } else {
+                        reply
+                            ?: JsonObject(emptyMap())
+                    },
+                )
+            }
+        return handler(llm, store, dialogs, system)
             .handleReply(1, case.string("input"), case.string("id"), reply?.let { 1L })
     }
 
@@ -205,32 +227,13 @@ internal class EvalHarness(
         dialogs: FakeDialogs,
         system: SystemCore,
         usage: theseus.agent.system.UsageRecorder = theseus.agent.system.NoUsageRecorder,
+        expenseBackend: SystemCore? = null,
+        expenseTrace: ((List<theseus.agent.llm.ToolCall>) -> Unit)? = null,
+        traceSink: ((String) -> Unit)? = null,
     ): MessageHandler {
         val renderer = ReplyRenderer(texts)
         val actions = ReminderActions(core, store, McpOperations(store, core), renderer, texts, clock)
-        val expenseCore =
-            SystemCore { _, _, body, operation ->
-                check(operation == null) { "В eval подтверждение расходов не выполняется" }
-                val response =
-                    when (body?.string("action")) {
-                        "accounts" -> """{"accounts":[{"id":8,"name":"Дача"}]}"""
-                        "dialog_context" -> """{"accounts":[{"name":"Дача","categories":["Еда","Транспорт"]}]}"""
-                        "archive_list" -> """{"accounts":[{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
-                        "delete_accounts" -> {
-                            val scope = body["scope"].toString()
-                            val active = if (body.string("scope") == "all") """{"id":8,"name":"Дача"},""" else ""
-                            """{"scope":$scope,"fingerprint":"eval","accounts":[$active{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
-                        }
-                        "snapshot" ->
-                            """{"account":{"id":8,"name":"Дача","timezone":"Europe/Moscow","version":1,"owner_participant":10},
-                        "people":[{"id":10,"name":"Аня","active":true},{"id":11,"name":"Саша","active":true},
-                        {"id":12,"name":"Маша","active":true}],
-                        "categories":[{"id":1,"name":"Еда"},{"id":2,"name":"Транспорт"}],
-                        "balances":[],"total":0,"count":0}"""
-                        else -> """{"accounts":[]}"""
-                    }
-                RestReply(200, objectJson(response))
-            }
+        val expenseCore = if (case["expense_fixture"]?.jsonPrimitive?.content == "vacation") vacationCore() else standardExpenseCore()
         return MessageHandler(
             core,
             llm,
@@ -242,15 +245,66 @@ internal class EvalHarness(
             dialogs = dialogs,
             systemCore = system,
             usage = usage,
+            expenseTrace = expenseTrace,
+            traceSink = traceSink,
             store = store,
-            expenses =
-                theseus.agent.expense.ExpenseFlow(
-                    expenseCore,
-                    store,
-                    clock,
-                ),
+            expenses = theseus.agent.expense.ExpenseFlow(expenseBackend ?: expenseCore, store, clock),
         )
     }
+
+    private val vacationAccount = """{"id":8,"name":"Отпуск","timezone":"Europe/Moscow","version":2,"owner_participant":10}"""
+    private val beach =
+        """{"id":91,"kind":"purchase","date":"2026-12-21","description":"пляж","payer":13,"total":123450,"kopecks":123450,
+           "shares":[{"person":10},{"person":12}]}"""
+    private val chocolates =
+        """{"id":92,"kind":"purchase","date":"2026-12-21","description":"шоколадки","payer":13,"total":93000,"kopecks":93000,
+           "shares":[{"person":10},{"person":11},{"person":12},{"person":13}]}"""
+
+    private fun vacationSnapshot() =
+        objectJson(
+            """{"account":$vacationAccount,"people":[{"id":10,"name":"Настя","active":true},{"id":11,"name":"Паша","active":true},
+            {"id":12,"name":"Оля","active":true},{"id":13,"name":"Олег","active":true}],"total":2911150,"count":7,
+            "balances":[],"purchases":[$beach,$chocolates]}""",
+        )
+
+    private fun vacationCore() =
+        SystemCore { _, _, body, operation ->
+            check(operation == null)
+            val response =
+                when (body?.string("action")) {
+                    "accounts" -> """{"accounts":[$vacationAccount]}"""
+                    "dialog_context" -> """{"accounts":[{"name":"Отпуск","people":["Настя","Паша","Оля","Олег"],"owner":"Настя"}]}"""
+                    "snapshot" -> vacationSnapshot().toString()
+                    "purchase_entry" -> if (body["entry"]?.jsonPrimitive?.content == "91") beach else chocolates
+                    "edit_purchase" -> """{"snapshot":${vacationSnapshot()},"after":[]}"""
+                    else -> """{"accounts":[]}"""
+                }
+            RestReply(200, objectJson(response))
+        }
+
+    private fun standardExpenseCore() =
+        SystemCore { _, _, body, operation ->
+            check(operation == null) { "В eval подтверждение расходов не выполняется" }
+            val response =
+                when (body?.string("action")) {
+                    "accounts" -> """{"accounts":[{"id":8,"name":"Дача"}]}"""
+                    "dialog_context" -> """{"accounts":[{"name":"Дача","categories":["Еда","Транспорт"]}]}"""
+                    "archive_list" -> """{"accounts":[{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
+                    "delete_accounts" -> {
+                        val scope = body["scope"].toString()
+                        val active = if (body.string("scope") == "all") """{"id":8,"name":"Дача"},""" else ""
+                        """{"scope":$scope,"fingerprint":"eval","accounts":[$active{"id":9,"name":"Поездка","archived_at":"2026-11-01T10:00:00Z"}]}"""
+                    }
+                    "snapshot" ->
+                        """{"account":{"id":8,"name":"Дача","timezone":"Europe/Moscow","version":1,"owner_participant":10},
+                        "people":[{"id":10,"name":"Аня","active":true},{"id":11,"name":"Саша","active":true},
+                        {"id":12,"name":"Маша","active":true}],
+                        "categories":[{"id":1,"name":"Еда"},{"id":2,"name":"Транспорт"}],
+                        "balances":[],"total":0,"count":0}"""
+                    else -> """{"accounts":[]}"""
+                }
+            RestReply(200, objectJson(response))
+        }
 }
 
 internal fun recurrence(value: JsonObject): Recurrence =

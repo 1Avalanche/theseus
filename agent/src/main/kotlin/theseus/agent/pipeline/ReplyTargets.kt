@@ -74,10 +74,17 @@ internal class ReplyTargets(
             buildJsonObject {
                 put("reminder_id", target.reminderId)
                 reminder.filterKeys { it in CARD_FIELDS }.forEach { (field, value) -> put(field, value) }
-                data["next_occurrence_local"]?.let { put("next_occurrence_local", it) }
-                target.occurrenceLocal?.let { put("occurrence_local", it) }
+                if (recurring) {
+                    data["next_occurrence_local"]?.let { put("next_occurrence_local", it) }
+                    target.occurrenceLocal?.let { put("occurrence_local", it) }
+                }
             }
-        val key = if (delivery) "context.reply" else "context.reply_message"
+        val key =
+            when {
+                delivery -> "context.reply"
+                recurring -> "context.reply_message"
+                else -> "context.reply_one_time"
+            }
         val zone = ZoneId.of(requireNotNull(user.timezone))
         val view = requireNotNull(renderer.render("get_reminder", result.text, zone, clock.instant())) to result
         return ReplyReference(
@@ -87,6 +94,7 @@ internal class ReplyTargets(
             card = view,
             title = reminder.value("text"),
             recurring = recurring,
+            activeOneTimeAt = reminder.activeOneTimeAt(),
         )
     }
 }
@@ -100,8 +108,23 @@ internal data class ReplyReference(
     val unavailable: String? = null,
     val title: String = "",
     val recurring: Boolean = false,
+    val activeOneTimeAt: String? = null,
 ) {
     val isMissing: Boolean get() = id == null && items.isEmpty()
+
+    /** Core сверит исходный момент с текущим расписанием при изменении. */
+    fun withOneTimeMoveSource(call: ToolCall): ToolCall {
+        val source = activeOneTimeAt
+        if (source == null || call.name != "update_reminder") return call
+        val args = runCatching { Json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull()
+        val matchingTarget = args?.numericId("reminder_id") == id && args?.value("scope") == "occurrence"
+        val pureMove = args?.keys == setOf("reminder_id", "scope", "when") && args["when"] is JsonObject
+        return if (args != null && matchingTarget && pureMove) {
+            call.copy(argumentsJson = JsonObject(args + ("occurrence_local" to JsonPrimitive(source))).toString())
+        } else {
+            call
+        }
+    }
 
     fun hides(tool: String): Boolean =
         when (tool) {
@@ -164,6 +187,11 @@ internal data class ReplyReference(
             else -> true
         }
 }
+
+private fun JsonObject.activeOneTimeAt(): String? =
+    (get("schedule") as? JsonObject)?.value("at_local")?.takeIf {
+        it.isNotBlank() && value("kind") == "one_time" && value("status") == "active"
+    }
 
 /** У потерянной привязки чтение разрешено по названному фрагменту цели. */
 internal fun unboundReminderName(question: String): String? =

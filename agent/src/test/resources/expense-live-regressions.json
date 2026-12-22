@@ -1,0 +1,47 @@
+{
+  "expense-trip-1-step-2": {
+    "input": "еще я (Настя) 600 за воду",
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"action\": \"purchase\", \"account\": \"Командировка\", \"purchases\": \n[{\"description\": \"вода\", \"amount\": \"600\", \"payer\": \"Настя\", \"people\": [\"Настя\"], \"date\": \"today\"}]\n\n}"
+      }
+    ],
+    "content": null
+  },
+  "expense-trip-3-step-4": {
+    "input": "и шоколадки 600 на самом деле",
+    "calls": [],
+    "content": "Сочи\nБыло: 21.12.2026 · шоколадки · 900 ₽\nОплата: Олег\nСтанет: 21.12.2026 · шоколадки · 600 ₽\nОплата: Олег\nСохранить?"
+  },
+  "expense-trip-4-step-5": {
+    "input": "Дима за такси 1200, ехали только мы с ним",
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"action\": \"purchase\", \"account\": \"\", \"purchases\": \n[{\"description\": \"такси\", \"amount\": \"1200\", \"payer\": \"Дима\", \"people\": [\"я\", \"Дима\"]}]\n\n}"
+      }
+    ],
+    "content": null
+  },
+  "expense-trip-4-step-4": {
+    "input": "Лена оплатила музей по 500 с человека",
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"purchases\":[{\"except\":[\"Дима\"],\"perParticipant\":true,\"amount\":\"500\",\"description\":\"музей\",\"payer\":\"Лена\"}],\"account\":\"Казань\",\"action\":\"purchase\"}"
+      }
+    ],
+    "content": null
+  },
+  "expense-trip-5-step-6": {
+    "input": "я 900 сувениры только для нас с Катей",
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"action\":\"purchase\",\"purchases\":[{\"people\":[\"Настя\",\"Катя\",\"Сережа\"],\"payer\":\"Настя\",\"amount\":\"900\",\"description\":\"сувениры\",\"except\":[\"Сережа\"]}],\"account\":\"Питер\"}"
+      }
+    ],
+    "content": null
+  }
+}

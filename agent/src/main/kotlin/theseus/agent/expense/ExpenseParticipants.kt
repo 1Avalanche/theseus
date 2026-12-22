@@ -26,7 +26,9 @@ internal class ExpenseParticipants(
             ) {
                 listOfNotNull(intent.name ?: intent.person)
             } else {
-                emptyList()
+                intent.purchases
+                    .flatMap { listOfNotNull(it.payer) + it.people.orEmpty() }
+                    .distinctBy { it.normalizedExpenseName() }
             }
         }
     private val marked = raw.indices.filter { raw[it].isSelf() || raw[it].markedOwner() != null }
@@ -61,4 +63,12 @@ internal fun ExpenseIntent.withPayerIdentity(label: String): ExpenseIntent {
             },
         repayment = repayment?.copy(from = resolve(repayment.from), to = resolve(repayment.to)),
     )
+}
+
+internal fun ExpenseIntent.nextMissingAmount(): PurchaseIntent? =
+    purchases.firstOrNull { action in setOf("purchase", "create", "add_person") && it.amount.isNullOrBlank() }
+
+internal fun ExpenseIntent.withNextAmount(answer: String): ExpenseIntent {
+    val index = purchases.indexOf(requireNotNull(nextMissingAmount()))
+    return copy(purchases = purchases.mapIndexed { i, item -> if (i == index) item.copy(amount = answer) else item })
 }

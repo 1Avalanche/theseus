@@ -22,7 +22,6 @@ internal val expenseJson = Json { ignoreUnknownKeys = true }
 /** Создание доступно только по явной просьбе в текущей реплике. */
 internal class ExpenseIntentTool {
     private val full = expenseDefinition()
-    private val existing = expenseDefinition(allowCreate = false)
     private val actions =
         (
             full.parameters
@@ -31,17 +30,14 @@ internal class ExpenseIntentTool {
                 .getValue("enum") as JsonArray
         ).toSet()
 
-    fun definition(
-        text: String,
-        naming: Boolean = false,
-    ) = if (naming || explicitCreate.containsMatchIn(text)) full else existing
+    fun definition() = full
 
     /** Допускаем предпросмотр по фактам из текущей реплики, даже если тема не распознана шаблоном. */
     fun groundedPreview(
         call: ToolCall,
         text: String,
     ): Boolean {
-        val intent = runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson) }.getOrNull() ?: return false
+        val intent = call.expenseIntent() ?: return false
         val words = text.normalizedExpenseName().split(Regex("""[^\p{L}\d]+""")).filter { it.isNotBlank() }
         val amounts =
             Regex("""\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?""")
@@ -61,17 +57,20 @@ internal class ExpenseIntentTool {
             "purchase" ->
                 intent.purchases.isNotEmpty() &&
                     intent.purchases.all { item ->
-                        item.amount?.let { runCatching { expenseKopecks(it, null) }.getOrNull() }?.let(amounts::remove) == true
+                        if (item.amount.isNullOrBlank()) {
+                            item.hasPayerIn(words)
+                        } else {
+                            runCatching { expenseKopecks(item.amount, null) }.getOrNull()?.let(amounts::remove) == true
+                        }
                     }
             "repayment" -> intent.repayment?.amount?.let { runCatching { expenseKopecks(it, null) }.getOrNull() } in amounts
             else -> false
         }
     }
 
-    fun approvedAction(call: ToolCall): String? =
-        runCatching { expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson).action }
-            .getOrNull()
-            ?.takeIf { JsonPrimitive(it) in actions }
+    private fun PurchaseIntent.hasPayerIn(words: List<String>) = payer?.normalizedExpenseName() in words && !description.isNullOrBlank()
+
+    fun approvedAction(call: ToolCall): String? = call.expenseIntent()?.action?.takeIf { JsonPrimitive(it) in actions }
 
     fun rejectsCreate(
         calls: List<ToolCall>,
@@ -79,40 +78,20 @@ internal class ExpenseIntentTool {
         naming: Boolean = false,
     ): Boolean {
         val call = calls.singleOrNull()?.takeIf { it.name == EXPENSE_TOOL } ?: return false
-        if (explicitCreate.containsMatchIn(text)) return false
         if (approvedAction(call) != "create") return false
-        if (!naming) return true
-        val draft = expenseJson.decodeFromString<ExpenseIntent>(call.argumentsJson)
+        val draft = call.expenseIntent() ?: return true
         val name = draft.name ?: draft.account
-        return name.isNullOrBlank() || !text.contains(name, ignoreCase = true)
-    }
-
-    private companion object {
-        val explicitCreate =
-            Regex(
-                "(?iuU)(?<!\\bне )\\b(открой|открыть|заведи|завести|создай|создать|сделай|сделать)" +
-                    "(?:\\s+(?:нам|мне|нов[а-я]+|общ[а-я]+|совместн[а-я]+|отдельн[а-я]+|ещ[её]|один|одну|пожалуйста)){0,6}" +
-                    "\\s+(сч[её]т[а-я]*|общак[а-я]*|складчин[а-я]*|общие\\s+(траты|расходы))\\b",
-            )
+        val named = !name.isNullOrBlank() && text.contains(name, ignoreCase = true)
+        return !requestsAccount(text) && !(named && naming) && !draft.describesNewGroup(text)
     }
 }
 
-internal fun expenseDefinition(allowCreate: Boolean = true) =
+internal fun expenseDefinition() =
     ToolDefinition(
         EXPENSE_TOOL,
         Texts.resourceText("expense/intent.md").trim(),
-        expenseSchema(allowCreate),
+        Json.parseToJsonElement(Texts.resourceText("expense/intent.json")).jsonObject,
     )
-
-private fun expenseSchema(allowCreate: Boolean): JsonObject {
-    val schema = Json.parseToJsonElement(Texts.resourceText("expense/intent.json")).jsonObject
-    if (allowCreate) return schema
-    val properties = schema.obj("properties")
-    val action = properties.obj("action")
-    val actions = action.getValue("enum") as JsonArray
-    val withoutCreate = JsonObject(action + ("enum" to JsonArray(actions.filterNot { it == JsonPrimitive("create") })))
-    return JsonObject(schema + ("properties" to JsonObject(properties + ("action" to withoutCreate))))
-}
 
 @Serializable
 internal data class ExpenseIntent(
@@ -147,6 +126,7 @@ internal data class PurchaseIntent(
     val date: String? = null,
     val category: String? = null,
     val unequal: Boolean = false,
+    val splitEvidence: String? = null,
 )
 
 @Serializable
@@ -168,6 +148,7 @@ internal data class ExpenseLink(
     val view: String? = null,
     val expected: String? = null,
     val confirmation: String? = null,
+    val pendingPayer: String? = null,
 ) {
     fun isFresh(now: Instant): Boolean = source?.let { Instant.parse(it).plus(java.time.Duration.ofHours(1)).isAfter(now) } == true
 }
@@ -221,6 +202,7 @@ private val accountAnswer =
 internal data class EntryLink(
     val kind: String,
     val id: Long,
+    val description: String? = null,
 )
 
 internal class ExpenseClarification(
@@ -242,6 +224,21 @@ internal fun ExpenseLink.context(
             view?.let { put("last_view", it) }
             expected?.let { put("expected", it) }
             if (entries.isNotEmpty()) put("entries", JsonArray(entries.map { JsonPrimitive(it.kind) }))
+            if (quoted && entries.any { it.description != null }) {
+                put(
+                    "numbered_entries",
+                    JsonArray(
+                        entries.mapIndexedNotNull { index, entry ->
+                            entry.description?.let { description ->
+                                buildJsonObject {
+                                    put("number", index + 1)
+                                    put("description", description)
+                                }
+                            }
+                        },
+                    ),
+                )
+            }
             if (choices.isNotEmpty()) {
                 put(
                     "visible",
@@ -258,7 +255,13 @@ internal fun ExpenseLink.context(
             }
             draft?.let { put("pending", Json.encodeToJsonElement(ExpenseIntent.serializer(), it)) }
         }
-    return texts.get(if (quoted) "context.expense_reply" else "context.expense_recent", mapOf("view" to data.toString()))
+    val key =
+        when {
+            !quoted -> "context.expense_recent"
+            account != null -> "context.expense_bound_reply"
+            else -> "context.expense_reply"
+        }
+    return texts.get(key, mapOf("view" to data.toString()))
 }
 
 internal fun String.normalizedExpenseName() = trim().lowercase(Locale.ROOT).replace('ё', 'е')
@@ -269,10 +272,10 @@ internal fun expenseKopecks(
     amount: String,
     currency: String?,
 ): Long {
-    if (currency != null && currency.normalizedExpenseName() != "rub") clarify("currency")
+    if (currency != null && currency.normalizedExpenseName() !in setOf("rub", "₽")) clarify("currency")
     val parts = rublesPattern.matchEntire(amount.trim()) ?: clarify("amount")
     val integer = parts.groupValues[1].filter { it in '0'..'9' }.trimStart('0')
-    return (integer + parts.groupValues[2].padEnd(2, '0')).toLongOrNull()?.takeIf { it > 0 }
+    return (integer + parts.groupValues[2].padEnd(2, '0')).toLongOrNull()
         ?: clarify("amount")
 }
 
@@ -346,7 +349,9 @@ internal class ExpenseDrafts(
             put("date", item.date?.let(::date) ?: before?.string("date") ?: day.toString())
             put("from", item.from?.let(people::id) ?: before?.number("from") ?: missing())
             put("to", item.to?.let(people::id) ?: before?.number("to") ?: missing())
-            put("kopecks", item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing())
+            val kopecks = item.amount?.let { expenseKopecks(it, item.currency) } ?: before?.number("kopecks") ?: missing()
+            if (kopecks == 0L) clarify("repayment_amount")
+            put("kopecks", kopecks)
         }
 
     fun date(input: String): String =
@@ -369,12 +374,29 @@ internal class ExpenseDrafts(
                 else -> people.active()
             }
         val excluded = people.ids(item.except)
-        val remaining = selected - excluded.toSet()
+        val remaining = applyExclusions(selected, excluded, item.people != null)
         val unique = selected.distinct().size == selected.size && excluded.distinct().size == excluded.size
         val countMatches = item.count == null || item.count == remaining.size
-        if (!unique || excluded.any { it !in selected }) clarify("split")
+        if (!unique) clarify("split")
         if (remaining.isEmpty() || !countMatches) clarify("split")
         return remaining
+    }
+
+    private fun applyExclusions(
+        selected: List<Long>,
+        excluded: List<Long>,
+        explicit: Boolean,
+    ): List<Long> {
+        if (excluded.isEmpty()) return selected
+        if (!explicit) {
+            if (!selected.containsAll(excluded)) clarify("split")
+            return selected - excluded.toSet()
+        }
+        val active = people.active().toSet()
+        if (!active.containsAll(excluded)) clarify("split")
+        if (selected.toSet() == active) return selected - excluded.toSet()
+        if (selected.toSet() != active - excluded.toSet()) clarify("split")
+        return selected
     }
 
     private fun missing(): Nothing = throw ExpenseClarification("details")

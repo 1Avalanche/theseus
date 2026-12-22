@@ -1,0 +1,60 @@
+{
+  "cases": [
+    {
+      "case_id": "expense-trip-1-step-2",
+      "input": "еще я (Настя) 600 за воду",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\":\"purchase\",\"purchases\":[{\"amount\":\"600\",\"description\":\"вода\",\"payer\":\"Настя\",\"people\":[\"Настя\",\"Витя\",\"Ира\"]}],\"account\":\"Командировка\"}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-2-step-3",
+      "input": "еще добавь Олю, она купила уголь и 800 отдала за овощи",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"names\":[\"Оля\"],\"purchases\":[{\"description\":\"уголь\",\"amount\":\"0\",\"payer\":\"Оля\"},{\"payer\":\"Оля\",\"amount\":\"800\",\"description\":\"овощи\"}],\"action\":\"add_person\",\"account\":\"дача\"}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-4-step-4",
+      "input": "Лена оплатила музей по 500 с человека",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\":\"purchase\",\"purchases\":[{\"payer\":\"Лена\",\"description\":\"музей\",\"perParticipant\":true,\"amount\":\"2000\"}]}"
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "expense-trip-5-step-5",
+      "input": "а в Казань я забыла добавить парковку 800",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "content": null,
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"purchases\":[{\"amount\":\"800\",\"payer\":\"Настя\",\"description\":\"парковка\"}],\"action\":\"purchase\"}"
+          }
+        ]
+      }
+    }
+  ]
+}

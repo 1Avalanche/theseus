@@ -13,7 +13,7 @@ data class PurchaseAmount(
     val basis: AmountBasis,
 ) {
     init {
-        require(kopecks > 0)
+        require(kopecks >= 0)
     }
 
     fun totalFor(participantCount: Int): Long {
@@ -25,12 +25,12 @@ data class PurchaseAmount(
     }
 }
 
-/** Разбирает положительную сумму в рублях. Некорректная запись, дробная копейка и переполнение дают null. */
+/** Разбирает неотрицательную сумму в рублях. Некорректная запись, дробная копейка и переполнение дают null. */
 fun parseRubles(input: String): Long? {
     val match = rubleAmount.matchEntire(input.trim()) ?: return null
     val rubles = match.groupValues[1].filter { it in '0'..'9' }.trimStart('0')
     val fractional = match.groupValues[2].padEnd(2, '0')
-    return (rubles + fractional).toLongOrNull()?.takeIf { it > 0 }
+    return (rubles + fractional).toLongOrNull()
 }
 
 /** Остаток получают первые участники в постоянном порядке добавления. */

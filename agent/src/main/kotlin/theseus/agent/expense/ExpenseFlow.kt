@@ -39,6 +39,27 @@ class ExpenseFlow(
 
     internal fun requestsChange(text: String): Boolean = expenseChange.containsMatchIn(text)
 
+    internal suspend fun corrections(
+        user: CoreUser,
+        calls: List<ToolCall>,
+        link: ExpenseLink?,
+        text: String,
+    ): List<ToolCall> =
+        try {
+            currentCorrection(calls, link, text) { account, entry ->
+                read(
+                    user,
+                    buildJsonObject {
+                        put("action", "purchase_entry")
+                        put("account", account)
+                        put("entry", entry)
+                    },
+                )
+            }
+        } catch (_: ExpenseClarification) {
+            calls
+        }
+
     internal fun context(
         link: ExpenseLink,
         texts: Texts,
@@ -58,7 +79,7 @@ class ExpenseFlow(
         return when {
             call == null -> BotReply(render.text("details"))
             intentTool.rejectsCreate(calls, text, (link ?: recent).awaitsName(clock.instant())) -> BotReply(render.text("create_clarify"))
-            else -> intent(user, key, call.argumentsJson, link, now, recent = recent)
+            else -> guarded { intent(user, key, call.normalizedExpense(text, user.name, link), link, now, recent = recent) }
         }
     }
 
@@ -173,6 +194,22 @@ class ExpenseFlow(
         }
     }
 
+    internal suspend fun continueAmount(
+        user: CoreUser,
+        event: String,
+        text: String,
+        link: ExpenseLink?,
+    ): BotReply? {
+        if (link?.expected != "purchase_amount") return null
+        val draft = link.draft ?: return null
+        val answer = amountAnswer.matchEntire(text)
+        if (answer == null && !negativeAmountAnswer.matches(text)) return null
+        if (!link.isFresh(clock.instant())) return result("stale")
+        if (answer == null) return cards.linked(BotReply(render.text("amount")), link)
+        val updated = draft.withNextAmount(answer.groupValues[1])
+        return intent(user, event, Json.encodeToString(updated), link, Instant.parse(link.source))
+    }
+
     internal suspend fun continueDraft(
         user: CoreUser,
         event: String,
@@ -185,11 +222,36 @@ class ExpenseFlow(
         if (!link.isFresh(clock.instant())) return null
         if (answer.normalizedExpenseName() in setOf("отмена", "не надо", "нет", "передумал", "передумала")) return result("cancelled")
         val source = Instant.parse(link.source)
+        if (link.expected == "add_payer" && answer.normalizedExpenseName() in setOf("да", "добавь", "да, добавь")) {
+            val updated = draft.copy(names = draft.names + requireNotNull(link.pendingPayer))
+            return intent(user, event, Json.encodeToString(updated), link, source)
+        }
         if (link.expected == "account_name" && simpleName.matches(answer)) {
             return intent(user, event, Json.encodeToString(draft.copy(name = answer)), link, source)
         }
+        if (link.expected == "purchase_payer" && link.account != null) {
+            return resolvePayer(user, event, draft, link, source, answer)
+        }
         if (link.expected != "owner" || link.account == null) return null
         return resolveOwner(user, event, draft, link, source, answer)
+    }
+
+    private suspend fun resolvePayer(
+        user: CoreUser,
+        event: String,
+        draft: ExpenseIntent,
+        link: ExpenseLink,
+        source: Instant,
+        answer: String,
+    ): BotReply? {
+        val index = draft.purchases.indexOfFirst { it.payer.isNullOrBlank() }
+        if (draft.action != "purchase" || index < 0) return null
+        return guarded {
+            val people = ExpensePeople(snapshot(user, requireNotNull(link.account)))
+            val id = runCatching { people.id(answer) }.getOrNull()?.takeIf { it in people.active() } ?: return null
+            val purchases = draft.purchases.mapIndexed { i, item -> if (i == index) item.copy(payer = people.label(id)) else item }
+            intent(user, event, Json.encodeToString(draft.copy(purchases = purchases)), link, source)
+        }
     }
 
     private suspend fun resolveOwner(
@@ -563,7 +625,7 @@ class ExpenseFlow(
                 put("action", "create")
                 put("name", name)
                 participants.writeTo(this)
-                link?.draft?.takeIf { it.action != "create" }?.let {
+                link?.draft?.takeIf { it.action != "create" && intent.purchases.isEmpty() }?.let {
                     put("_draft", Json.encodeToJsonElement(ExpenseIntent.serializer(), it))
                     put("_source", source.toString())
                 }
@@ -574,9 +636,14 @@ class ExpenseFlow(
             } else {
                 render.text("create", "name" to name, "people" to participants.display())
             }
-        return confirmations.confirm(user, key, body, prompt)
+        val duplicate = active.rows("accounts").any { it.string("name")?.normalizedExpenseName() == name.normalizedExpenseName() }
+        val heading = if (duplicate) render.text("create_another", "prompt" to prompt) else prompt
+        if (intent.purchases.isEmpty()) return confirmations.confirm(user, key, body, heading)
+        val state = buildJsonObject { put("account", buildJsonObject { put("timezone", user.timezone) }) }
+        return confirmations.initial(user, key, body, heading, InitialPurchases(intent, participants, state, source))
     }
 
+    @Suppress("ReturnCount") // Отчёты и неполные покупки завершают ход до предпросмотра.
     private suspend fun onAccount(
         user: CoreUser,
         key: String,
@@ -592,8 +659,10 @@ class ExpenseFlow(
             return archivedDraft(user, key, intent, account, source)
         }
         if (intent.action == "add_person") {
-            return addParticipants(user, key, intent, snapshot)
+            return addParticipants(user, key, intent, snapshot, source)
         }
+        confirmations.missingAmount(intent, account.requiredNumber("id"), source)?.let { return it }
+        confirmations.missingPayer(intent, account.requiredNumber("id"), source)?.let { return it }
         val body = mutation(user, intent, snapshot, link, source)
         if (intent.action in peopleActions) {
             val label = intent.name ?: intent.person ?: throw ExpenseClarification("person")
@@ -607,6 +676,7 @@ class ExpenseFlow(
         key: String,
         intent: ExpenseIntent,
         snapshot: JsonObject,
+        source: Instant,
     ): BotReply {
         val account = snapshot.obj("account")
         val participants = ExpenseParticipants(intent, user.name)
@@ -619,6 +689,9 @@ class ExpenseFlow(
                 participants.writeTo(this)
             }
         val prompt = render.text("add_people", "name" to account.string("name").orEmpty(), "people" to participants.display())
+        if (intent.purchases.isNotEmpty()) {
+            return confirmations.initial(user, key, body, prompt, InitialPurchases(intent, participants, snapshot, source))
+        }
         return confirmations.confirm(user, key, body, prompt)
     }
 
@@ -729,13 +802,7 @@ class ExpenseFlow(
                 )
             }
             wire.string("action") in receiptActions -> {
-                val text =
-                    render.text(
-                        "receipt",
-                        "name" to reply.obj("account").string("name").orEmpty(),
-                        "total" to money(reply.requiredNumber("total")),
-                    )
-                cards.linked(BotReply(text), ExpenseLink(targetId, wire.appliedEntries(reply), view = "receipt"))
+                cards.linked(BotReply(render.text("receipt")), ExpenseLink(targetId, wire.appliedEntries(reply), view = "receipt"))
             }
             else -> summary(user, event, reply, "brief", prefix = render.text("saved"))
         }
@@ -963,6 +1030,8 @@ class ExpenseFlow(
                     """архивируй|закрой|открой|верни|перенеси|распредели|раздели|убери|сделай|назначь|создай|заведи)\b""",
             )
         private const val SUM = """(\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d{1,2})?)"""
+        val amountAnswer = Regex("""(?iuU)\s*$SUM\s*(?:₽|р|руб|рублей|рубля|рубль)?[.!]?\s*""")
+        val negativeAmountAnswer = Regex("""(?iuU)^\s*(?:[-−]\s*|минус\s+)$SUM\s*(?:₽|р|руб|рублей|рубля|рубль)?[.!]?\s*$""")
         val correction = Regex("""(?iuU)\s*(?:(?:измени|исправь|поправь)\s*[:,]?\s*)?не\s+$SUM\s*₽?\s*,?\s*а\s+$SUM\s*₽?[.!]?\s*""")
         val receiptActions = setOf("purchase", "repayment", "edit_purchase", "edit_repayment", "void_purchase", "void_repayment")
         val entryActions = setOf("edit_purchase", "edit_repayment", "void_purchase", "void_repayment")

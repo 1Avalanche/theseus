@@ -32,6 +32,7 @@ import theseus.core.domain.user.AccountException
 import theseus.core.texts.Texts
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.util.UUID
 
 data class ToolOutcome(
@@ -301,14 +302,13 @@ class ReminderTools(
             val patch = args.optionalObject("recurrence") ?: timePatch
             patch?.let { checkFields(it, recurrenceFields) }
             val repeated = patch?.let { mergeRecurrence(old, it) }
+            val (scope, occurrence) = updateTarget(old, args, at != null && repeated == null)
             val change =
                 reminders.update(
                     user,
                     args.id(),
-                    args.optionalString("scope"),
-                    args.optionalString("occurrence_local")?.let {
-                        if (it.length == DATE_LENGTH) parseDate(it).atTime(old.startLocal.toLocalTime()) else parseMoment(it)
-                    },
+                    scope,
+                    occurrence,
                     args.optionalString("text"),
                     at.takeUnless { timePatch != null },
                     repeated,
@@ -321,6 +321,23 @@ class ReminderTools(
                 put("warnings", JsonArray(change.warnings.map(::JsonPrimitive)))
             }
         }
+
+    private fun updateTarget(
+        old: Reminder,
+        args: JsonObject,
+        moving: Boolean,
+    ): Pair<String?, LocalDateTime?> {
+        val scope = args.optionalString("scope")
+        val source = args.optionalString("occurrence_local")
+        val oneTime = old.recurrenceRule == null && moving
+        // Разовое переносится напрямую только при совпадении полного исходного момента.
+        if (oneTime && scope == "occurrence" && source == LocalFormats.formatMoment(old.startLocal)) return null to null
+        val occurrence =
+            source?.let {
+                if (it.length == DATE_LENGTH) parseDate(it).atTime(old.startLocal.toLocalTime()) else parseMoment(it)
+            }
+        return scope to occurrence
+    }
 
     private fun timePatch(
         old: Reminder,
@@ -349,7 +366,7 @@ class ReminderTools(
         val dto = json.decodeFromJsonElement<WhenDto>(value)
         return When(
             date = dto.date?.let(::parseDate),
-            time = dto.time?.let { LocalFormats.parseTime(it) ?: throw DomainException(ErrorCode.INVALID_TIME) },
+            time = dto.time?.let(::toolTime),
             after = dto.after?.let { After(it.days, it.hours, it.minutes) },
             partOfDay = dto.partOfDay?.let(::partOfDay),
         )
@@ -363,12 +380,18 @@ class ReminderTools(
             dto.byWeekday,
             dto.byMonthDay,
             dto.byMonth,
-            dto.time?.let { LocalFormats.parseTime(it) ?: throw DomainException(ErrorCode.INVALID_TIME) },
+            dto.time?.let(::toolTime),
             dto.startDate?.let(::parseDate),
             dto.until?.let(::parseDate),
             dto.count,
             dto.partOfDay?.let(::partOfDay),
         )
+    }
+
+    private fun toolTime(value: String): LocalTime {
+        val hourOnly = value.length in 1..2 && value.all { it in '0'..'9' }
+        val normalized = if (hourOnly) "${value.padStart(2, '0')}:00" else value
+        return LocalFormats.parseTime(normalized) ?: throw DomainException(ErrorCode.INVALID_TIME)
     }
 
     private fun partOfDay(value: String): PartOfDay = PartOfDay.entries.firstOrNull { it.name.lowercase() == value } ?: invalid()

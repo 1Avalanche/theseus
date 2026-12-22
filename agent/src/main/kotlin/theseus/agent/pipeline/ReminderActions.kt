@@ -377,6 +377,33 @@ class ReminderActions(
         recordReplyView(user, eventKey, text, data)
     }
 
+    internal suspend fun lastReminder(
+        user: CoreUser,
+        events: List<String>,
+    ): JsonObject? {
+        return events.firstNotNullOfOrNull { event ->
+            val saved = store.findEvent(event) ?: return@firstNotNullOfOrNull null
+            if (!saved.delivered ||
+                saved.snapshot.user?.id != user.id ||
+                saved.snapshot.input.chatId != user.chatId
+            ) {
+                return@firstNotNullOfOrNull null
+            }
+            val row =
+                store
+                    .eventOperations(event)
+                    .lastOrNull {
+                        it.first.userId == user.id &&
+                            it.first.method in setOf("MCP", "REPLY_VIEW") &&
+                            it.second?.successful == true &&
+                            it.second?.body?.get("reminder") is JsonObject
+                    }?.second
+                    ?.body
+                    ?.get("reminder") as? JsonObject ?: return@firstNotNullOfOrNull null
+            JsonObject(row.filterKeys { it in setOf("text", "kind", "status", "start_local", "timezone") })
+        }
+    }
+
     internal suspend fun recentReply(
         user: CoreUser,
         eventId: String,

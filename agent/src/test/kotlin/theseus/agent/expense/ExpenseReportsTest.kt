@@ -10,15 +10,21 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import theseus.agent.core.CoreUser
 import theseus.agent.dialog.DialogStore
+import theseus.agent.llm.ChatMessage
+import theseus.agent.llm.Role
+import theseus.agent.llm.ToolCall
+import theseus.agent.pipeline.FakeDialogs
 import theseus.agent.pipeline.MessageHandler
 import theseus.agent.pipeline.MessageHandlerTest.FakeCore
 import theseus.agent.pipeline.MessageHandlerTest.FakeLlm
 import theseus.agent.pipeline.ReplyRenderer
 import theseus.agent.prompt.PromptBuilder
+import theseus.agent.system.EventSnapshot
 import theseus.agent.system.InMemoryAgentStore
 import theseus.agent.system.Incoming
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
+import theseus.agent.system.finishWithParts
 import theseus.agent.texts.Texts
 import java.time.Clock
 import java.time.Instant
@@ -36,6 +42,99 @@ class ExpenseReportsTest {
            "people":[{"id":10,"name":"Маша","active":true},{"id":11,"name":"Аня","active":true},{"id":12,"name":"Саша","active":true}],
            "categories":[],"total":100000,"count":1,"balances":[],"transfers":[],"by_category":[],"by_date":[]}""",
         )
+
+    @Test
+    fun `one message creates a single confirmation for the account and three purchases`() =
+        runTest {
+            val core = FixtureCore()
+            val flow = flow(core, InMemoryAgentStore())
+            val text =
+                "создай новый счет - Командировка. едут Настя, Витя, Ира\n" +
+                    "Настя заплатила за уборку - 2100\nВитя заплатил за пиво - 3200 \nИра заплатила за такси - 2005"
+            val raw = """{"action":"create","name":"Командировка","names":["Настя","Витя","Ира"],"purchases":[
+                {"payer":"Настя","description":"уборка","amount":"2100"},
+                {"payer":"Витя","description":"пиво","amount":"3200"},
+                {"payer":"Ира","description":"такси","amount":"2005"}]}"""
+            val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_TOOL, raw))))
+            val preview = requireNotNull(handler(llm, flow).handleReply(user.chatId, text, "trip"))
+            assertTrue(preview.text.contains("7 305 ₽"), preview.text)
+            assertTrue(core.commits.isEmpty())
+            flow.sent(user.id, user.chatId, 703, preview.parts.single().operationKey)
+            val accept =
+                Incoming(
+                    "accept",
+                    user.chatId,
+                    callback =
+                        preview.buttons
+                            .single()
+                            .first()
+                            .data,
+                )
+            flow.callback(accept, user)
+            assertEquals(1, core.commits.size)
+            val saved = core.requests.single { it.string("confirmed_at") != null }
+            assertEquals(listOf(210000L, 320000L, 200500L), saved.rows("initial_purchases").map { it.number("kopecks") })
+            val link = requireNotNull(flow.link(user, 703))
+            assertEquals(8L, link.account)
+            assertEquals(listOf(91L, 92L, 93L), link.entries.map { it.id })
+        }
+
+    @Test
+    fun `create with purchases keeps all rows while asking for amount and unknown payer`() =
+        runTest {
+            val store = InMemoryAgentStore()
+            val core = FixtureCore()
+            val flow = flow(core, store)
+            val raw = """{"action":"create","name":"Командировка","names":["Настя","Витя"],"purchases":[
+                {"payer":"Настя","description":"уборка","amount":"2100"},
+                {"payer":"Витя","description":"пиво","amount":"3200"},
+                {"payer":"Ира","description":"такси"}]}"""
+            val question = flow.intent(user, "create", raw, null, now)
+            assertEquals("Сколько за «такси»?", question.text)
+            flow.sent(user.id, user.chatId, 701, question.parts.single().operationKey)
+            val payer = requireNotNull(flow.continueAmount(user, "amount", "2005", flow.link(user, 701)))
+            assertTrue(payer.text.contains("Ира"))
+            flow.sent(user.id, user.chatId, 702, payer.parts.single().operationKey)
+            val preview = requireNotNull(flow.continueDraft(user, "payer", "да", flow.link(user, 702)))
+            assertTrue(preview.text.contains("Настя, Витя, Ира"), preview.text)
+            assertTrue(preview.text.contains("7 305 ₽"), preview.text)
+            assertTrue(preview.text.contains("Оплата: Ира"))
+            assertEquals(2, preview.buttons.flatten().size)
+            val rows = core.requests.single { it.boolean("preview") }.rows("initial_purchases")
+            assertEquals(listOf(-1L, -2L, -3L), rows.map { it.number("payer") })
+            assertTrue(rows.all { it["people"].toString() == "[-1,-2,-3]" })
+            assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
+    fun `resolve inferred participants and split with new payer`() {
+        val create =
+            ExpenseIntent(
+                "create",
+                purchases =
+                    listOf(
+                        PurchaseIntent(payer = "я", amount = "500"),
+                        PurchaseIntent(payer = "Аня", amount = "700"),
+                    ),
+            )
+        val members = ExpenseParticipants(create, user.name)
+        assertEquals(listOf("Маша", "Аня"), members.names)
+        assertEquals(0, members.owner)
+        val add =
+            ExpenseIntent(
+                "add_person",
+                names = listOf("Олег"),
+                purchases =
+                    listOf(
+                        PurchaseIntent(payer = "Олег", date = "yesterday", amount = "2000", people = listOf("я", "Олег")),
+                    ),
+            )
+        val batch = InitialPurchases(add, ExpenseParticipants(add, user.name), snapshot, now)
+        val row = batch.purchases("Расход").single().jsonObject
+        assertEquals("2026-07-11", row.string("date"))
+        assertEquals(-1L, row.number("payer"))
+        assertEquals("[10,-1]", row["people"].toString())
+    }
 
     @Test
     fun `both preview and receipt edit the same saved purchase after restart`() =
@@ -87,7 +186,8 @@ class ExpenseReportsTest {
     @Test
     fun `date and person reports show payments only and settlement is separate`() =
         runTest {
-            val flow = flow(FixtureCore(), InMemoryAgentStore())
+            val core = FixtureCore()
+            val flow = flow(core, InMemoryAgentStore())
             val main = flow.intent(user, "view", """{"action":"view"}""", null, now)
 
             suspend fun click(
@@ -110,7 +210,11 @@ class ExpenseReportsTest {
             val dates = click(main, "По датам")
             val final = click(main, "Финальный подсчёт")
             val heading = "Дача · Всего потрачено: 1 000 ₽"
-            assertEquals("$heading\nСаша оплатил(а) всего: 700 ₽\n1. 10.07.2026 700 ₽ - Пляж", person.text)
+            assertEquals("$heading\nСаша оплатил(а) всего: 700 ₽\n1. 10.07.2026 700 ₽ - Пляж за Маша, Аня", person.text)
+            assertEquals(
+                "$heading\nМаша оплатил(а) всего: 300 ₽\n1. 11.07.2026 300 ₽ - Еда за всех",
+                click(people, "Маша").text,
+            )
             assertEquals(
                 "$heading\n10.07.2026\n    Саша оплатил(а) 700 ₽ Пляж за Маша, Аня\n\n11.07.2026\n    Маша оплатил(а) 300 ₽ Еда за всех",
                 dates.text,
@@ -118,6 +222,55 @@ class ExpenseReportsTest {
             assertFalse(main.text.contains("→"))
             assertTrue(final.text.contains("Маша → Саша · 350 ₽"))
             assertTrue(listOf(person, dates, final).all { it.buttons.isEmpty() })
+            flow.sent(user.id, user.chatId, 503, person.parts.single().operationKey)
+            val args = """{"action":"edit_purchase","number":1,"purchases":[{"amount":"1243"}]}"""
+            val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_TOOL, args))))
+            val edit = requireNotNull(handler(llm, flow).handleReply(user.chatId, "исправь - за пляж было 1243", "edit-report", 503))
+            assertTrue(edit.buttons.isNotEmpty(), edit.text)
+            assertTrue(
+                llm.requests
+                    .single()
+                    .messages
+                    .any { it.content.orEmpty().contains("Пляж") },
+            )
+            val preview = core.requests.single { it.boolean("preview") }
+            assertEquals(1L, preview.number("entry"))
+            assertEquals(124300L, preview.rows("purchases").single().number("kopecks"))
+            assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
+    fun `retry extracts a partial purchase and preserves the split across restart`() =
+        runTest {
+            val core = FixtureCore()
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            val args = """{"action":"purchase","purchases":[{"description":"пиво","payer":"Аня","people":["я","Аня"]}]}"""
+            val llm =
+                FakeLlm(
+                    ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", "assistant_reply", """{"topic":"clarify_expense"}"""))),
+                    ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("2", EXPENSE_TOOL, args))),
+                )
+            val first = handler(llm, flow(core, store), dialogs)
+            val question = requireNotNull(first.handleReply(user.chatId, "Аня платила за пиво, только я и она", "partial"))
+            assertEquals("Сколько за «пиво»?", question.text)
+            assertTrue(core.requests.none { it.boolean("preview") })
+            store.beginEvent(EventSnapshot(Incoming("partial", user.chatId), user, null))
+            store.finishWithParts("partial", question)
+            store.delivered("partial")
+            val restarted = handler(llm, flow(core, store), dialogs)
+            val card = requireNotNull(restarted.handleReply(user.chatId, "1 250,50 ₽", "amount"))
+            assertTrue(card.buttons.isNotEmpty(), card.text)
+            val row =
+                core.requests
+                    .single { it.boolean("preview") }
+                    .rows("purchases")
+                    .single()
+            assertEquals(125050L, row.number("kopecks"))
+            assertEquals(11L, row.number("payer"))
+            assertEquals("[10,11]", row["people"].toString())
+            assertEquals(2, llm.requests.size)
+            assertTrue(core.commits.isEmpty())
         }
 
     private fun flow(
@@ -158,6 +311,15 @@ class ExpenseReportsTest {
             val state = snapshot
             val response =
                 when {
+                    request.boolean("preview") && request.string("action") == "create" ->
+                        json(
+                            """{"snapshot":{"account":{"name":"Командировка"},"people":[
+                            {"id":-1,"name":"Настя","active":true},{"id":-2,"name":"Витя","active":true},{"id":-3,"name":"Ира","active":true}]},
+                            "batch_total":730500,"after":[
+                            {"kind":"purchase","description":"уборка","payer":-1,"total":210000},
+                            {"kind":"purchase","description":"пиво","payer":-2,"total":320000},
+                            {"kind":"purchase","description":"такси","payer":-3,"total":200500}]}""",
+                        )
                     request.string("action") == "purchase_entry" ->
                         json(
                             """{"id":91,"kind":"purchase","date":"2026-07-12","description":"Пляж","payer":12,"total":144000,
@@ -173,11 +335,16 @@ class ExpenseReportsTest {
                         ]}""",
                                 ),
                         )
+                    request.string("action") == "create" -> {
+                        requireNotNull(operationId)
+                        JsonObject(state + json("""{"applied":[91,92,93]}"""))
+                    }
                     request.string("action") == "purchase" && operationId != null -> JsonObject(state + json("""{"applied":[91]}"""))
                     request.string("action") == "snapshot" ->
                         JsonObject(
                             state + json("""{"transfers":[{"from":10,"to":12,"kopecks":35000}]}"""),
                         )
+                    request.string("action") == "dialog_context" -> json("""{"accounts":[{"name":"Дача"}]}""")
                     request.string("action") == "accounts" -> json("""{"accounts":[{"id":8,"name":"Дача"}]}""")
                     request.boolean("preview") -> json("""{"snapshot":$state,"after":[]}""")
                     else -> error("Неожиданный вызов")

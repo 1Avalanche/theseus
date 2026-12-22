@@ -1,0 +1,42 @@
+{
+  "cases": [
+    {
+      "case_id": "expense-trip-5-step-6",
+      "input": "я 900 сувениры только для нас с Катей",
+      "model": "anthropic/claude-haiku-5.5",
+      "answer": {
+        "calls": [
+          {
+            "tool": "assistant_reply",
+            "arguments": "{\"topic\": \"clarify_expense\"}"
+          }
+        ],
+        "content": null
+      },
+      "retry": {
+        "calls": [
+          {
+            "tool": "expense_intent",
+            "arguments": "{\"action\": \"purchase\", \"account\": \"Питер\", \"purchases\": \n[{\"description\": \"сувениры\", \"amount\": \"900\", \"payer\": \"Настя\", \"people\": [\"Настя\", \"Катя\"], \"date\": \"today\", \"splitEvidence\": \"только для нас с Катей\"}]\n\n}"
+          }
+        ],
+        "content": null
+      },
+      "retry_hint": "Разбери покупку из текущей реплики через expense_intent"
+    },
+    {
+      "case_id": "expense-trip-5-step-7",
+      "input": "перенеси на 12",
+      "model": "google/gemini-3.1-flash-lite",
+      "answer": {
+        "calls": [
+          {
+            "tool": "update_reminder",
+            "arguments": "{\"when\":{\"time\":\"12:00\"},\"scope\":\"occurrence\",\"reminder_id\":1}"
+          }
+        ],
+        "content": null
+      }
+    }
+  ]
+}

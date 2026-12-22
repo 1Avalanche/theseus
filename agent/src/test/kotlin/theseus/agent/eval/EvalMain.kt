@@ -112,7 +112,7 @@ fun main(args: Array<String>) =
     runBlocking {
         val data = EvalData(Path.of("").toAbsolutePath())
         val mode = args.firstOrNull() ?: "validate"
-        require(mode in setOf("validate", "smoke", "run", "report"))
+        require(mode in setOf("validate", "smoke", "run", "report", "expense-feedback", "expense-trips", "expense-steps"))
         if (mode == "validate") {
             data.cases.forEach { EvalHarness(data, it) }
             println("Проверено кейсов: ${data.cases.size}; моделей: ${data.models.size}")
@@ -123,7 +123,23 @@ fun main(args: Array<String>) =
         FileChannel.open(results.resolve(".lock"), CREATE, WRITE).use { channel ->
             channel.tryLock().use { lock ->
                 check(lock != null) { "Другой eval уже работает" }
-                val run = results.resolve("stage6")
+                val feedback = mode == "expense-feedback"
+                val trips = mode == "expense-trips" || mode == "expense-steps"
+                val selection =
+                    if (mode ==
+                        "expense-steps"
+                    ) {
+                        ExpenseStepSelection(args.drop(1), stagedTrips.map { it.string("id") }.toSet(), data.models)
+                    } else {
+                        null
+                    }
+                val replay =
+                    args.getOrNull(1)?.takeUnless { mode == "expense-steps" }?.let {
+                        require(mode == "expense-trips" && args.size == 3)
+                        TripReplay(results, it, args[2])
+                    }
+                val suffix = replay?.suffix ?: selection?.suffix.orEmpty()
+                val run = results.resolve(if (feedback || trips) "$mode-${fingerprint(data.root)}$suffix" else "stage6")
                 Files.createDirectories(run)
                 if (mode == "report") {
                     report(run)
@@ -134,6 +150,9 @@ fun main(args: Array<String>) =
                     buildJsonObject {
                         put("fingerprint", fingerprint(data.root))
                         put("config", data.config)
+                        if (selection?.keys?.isNotEmpty() == true) {
+                            put("selection", JsonArray(selection.keys.map(::JsonPrimitive)))
+                        }
                         put(
                             "created_at",
                             java.time.Instant
@@ -155,8 +174,9 @@ fun main(args: Array<String>) =
                         objectJson(http.get("https://openrouter.ai/api/v1/models").bodyAsText()).rows("data").associateBy {
                             it.jsonObject.string("id")
                         }
+                    val models = data.models.filter { selection?.includesModel(it) != false }
                     val prices =
-                        data.models.associateWith { model ->
+                        models.associateWith { model ->
                             val entry = requireNotNull(catalog[model]) { "Модель недоступна: $model" }.jsonObject
                             require(entry.rows("supported_parameters").any { it.jsonPrimitive.content == "tools" })
                             val price = entry.getValue("pricing").jsonObject
@@ -176,7 +196,19 @@ fun main(args: Array<String>) =
                             .rows("smoke_cases")
                             .map { it.jsonPrimitive.content }
                             .toSet()
-                    val selected = data.cases.filter { mode == "run" || it.string("id") in smoke }
+                    val selected =
+                        if (trips) {
+                            val scenarios = if (mode == "expense-steps") stagedTrips else tripCases
+                            scenarios
+                                .filter {
+                                    replay?.includes(it.string("id")) != false &&
+                                        selection?.includesCase(it.string("id")) != false
+                                }.also { require(it.isNotEmpty()) }
+                        } else if (feedback) {
+                            data.expenseFeedback + data.cases.filter { it.string("id") == "expense-report-reply" }
+                        } else {
+                            data.cases.filter { mode == "run" || it.string("id") in smoke }
+                        }
                     val completed =
                         if (Files.exists(run.resolve("cases.jsonl"))) {
                             Files
@@ -188,9 +220,10 @@ fun main(args: Array<String>) =
                             emptySet()
                         }
                     for (case in selected) {
-                        for (model in data.models) {
+                        for (model in models.filter { selection?.includes(case.string("id"), it) != false }) {
                             val caseKey = "$model:${case.string("id")}"
-                            if (caseKey in completed) continue
+                            if (caseKey in completed || caseKey in replay?.completed.orEmpty()) continue
+                            val replayed = replay?.responses(model, case.string("id"))
                             val marker = run.resolve("active.json")
                             check(!Files.exists(marker)) { "Предыдущий кейс прерван; автоматический платный повтор запрещён" }
                             durableWrite(marker, buildJsonObject { put("case", caseKey) }.toString())
@@ -218,6 +251,10 @@ fun main(args: Array<String>) =
                                 object : LlmClient {
                                     override suspend fun complete(request: LlmRequest): LlmResponse {
                                         check(!transportFailed) { "Предыдущее обращение требует сверки" }
+                                        replayed?.take(request)?.let { saved ->
+                                            calls += saved.message.toolCalls
+                                            return saved
+                                        }
                                         transportFailed = true
                                         // Полное разрешённое входное окно и вывод резервируются без скидки кеша.
                                         val reservedPrice = textPrice(price)
@@ -238,6 +275,8 @@ fun main(args: Array<String>) =
                                                         put("case_id", case.string("id"))
                                                         put("model", model)
                                                         put("error", failure.javaClass.simpleName)
+                                                        put("role", request.role)
+                                                        put("latency_ms", (System.nanoTime() - started) / 1_000_000)
                                                     },
                                                 )
                                                 throw failure
@@ -251,6 +290,21 @@ fun main(args: Array<String>) =
                                                 put("model", model)
                                                 put("actual_model", response.model)
                                                 put("role", request.role)
+                                                if (trips) {
+                                                    put("tools", JsonArray(request.tools.map { JsonPrimitive(it.name) }))
+                                                    val dialog = request.messages.filter { it.role != theseus.agent.llm.Role.SYSTEM }
+                                                    put(
+                                                        "dialog",
+                                                        JsonArray(
+                                                            dialog.map {
+                                                                buildJsonObject {
+                                                                    put("role", it.role.name)
+                                                                    put("content", it.content)
+                                                                }
+                                                            },
+                                                        ),
+                                                    )
+                                                }
                                                 put("latency_ms", (System.nanoTime() - started) / 1_000_000)
                                                 put("tokens_in", response.usage?.tokensIn)
                                                 put("tokens_out", response.usage?.tokensOut)
@@ -275,16 +329,24 @@ fun main(args: Array<String>) =
                                         return response
                                     }
                                 }
-                            val reply = harness.run(guarded)
+                            val trip = if (trips) recordedTrip(harness, guarded, run, model) else null
+                            check(replayed?.exhausted() != false) { "Сохранённый ответ не был использован" }
+                            val reply = if (trip == null) harness.run(guarded) else null
                             check(!transportFailed) { "Ошибка обращения: резерв сохранён, повтор запрещён" }
-                            val assessment = EvalMatcher(harness.context).assess(case, calls, reply?.text, before != harness.state)
+                            val assessment =
+                                trip?.assessment ?: EvalMatcher(harness.context).assess(
+                                    case,
+                                    calls,
+                                    reply?.text,
+                                    before != harness.state,
+                                )
                             append(
                                 run.resolve("cases.jsonl"),
                                 buildJsonObject {
                                     put("model", model)
                                     put("case_id", case.string("id"))
                                     put("category", case.string("category"))
-                                    put("reply", reply?.text)
+                                    put("reply", trip?.transcript ?: reply?.text)
                                     put("buttons", reply?.buttons?.size ?: 0)
                                     put("changed", before != harness.state)
                                     put("executed", JsonArray(harness.executed))
@@ -351,7 +413,7 @@ internal fun report(run: Path) {
         "# Результаты eval\n\n$summary\n\n" +
             rows.joinToString("\n") {
                 "- ${it.string("case_id")} / ${it.string("model")}: ${it.getValue("assessment")}; ответ: ${it["reply"]}"
-            },
+            } + tripDetails(attempts),
     )
 }
 

@@ -48,7 +48,7 @@ class OpenRouterClientTest {
                         listOfNotNull(ChatMessage(Role.USER, "с".repeat(500)).takeIf { summary }) +
                         ChatMessage(Role.USER, "аня - 3000 еда")
                 val definitions =
-                    productionTools().map(TurnTools::compact) + dialogue + reference + expenseDefinition(allowCreate = summary)
+                    productionTools().map(TurnTools::compact) + dialogue + reference + expenseDefinition()
                 client.complete(LlmRequest(messages, definitions))
                 val body = Json.parseToJsonElement(captured.last()).jsonObject
                 assertEquals("2000", body.getValue("max_tokens").jsonPrimitive.content)
@@ -83,7 +83,7 @@ class OpenRouterClientTest {
                         .jsonObject
                 val actions = action.getValue("enum").jsonArray.map { it.jsonPrimitive.content }
                 assertTrue(actions.containsAll(listOf("purchase", "repayment", "view", "archive", "delete_account")))
-                assertEquals(summary, "create" in actions)
+                assertTrue("create" in actions)
             }
         }
 

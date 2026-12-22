@@ -6,6 +6,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import theseus.agent.core.CoreClient
 import theseus.agent.core.CoreUser
+import theseus.agent.expense.completedExpense
 import theseus.agent.pipeline.DialogReplies
 import theseus.agent.texts.Texts
 
@@ -181,7 +182,9 @@ class SystemHandler(
             val now = clock.instant()
             val session = memory.open(user.id, user.chatId, now)
             memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.USER, action, now)
-            memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.ASSISTANT, reply.text, now)
+            val saved = input.callback?.takeIf { it.startsWith("ex:y:") }?.let { store.completedExpense(user, it) }
+            val history = if (saved == null) reply.text else texts.get("context.completed", mapOf("data" to saved.toString()))
+            memory.append(session.id, user.id, input.id, theseus.agent.llm.Role.ASSISTANT, history, now)
         }
         return reply
     }

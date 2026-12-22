@@ -1,0 +1,67 @@
+{
+  "expense-trip-1-step-2": {
+    "input": "еще я (Настя) 600 за воду",
+    "model": "anthropic/claude-haiku-5.5",
+    "content": null,
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"action\": \"purchase\", \"purchases\": [{\"description\":\"вода\",\"amount\":\"600\",\"payer\":\"я\"}]}"
+      }
+    ]
+  },
+  "expense-trip-2-step-2": {
+    "input": "к нам еще Саша присоединился, добавь его в счет. он вчера 2100 за шашлык отдал",
+    "model": "google/gemini-3.1-flash-lite",
+    "content": null,
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"name\":\"дача\",\"names\":[\"Саша\"],\"action\":\"add_person\"}"
+      },
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"account\":\"дача\",\"purchases\":[{\"description\":\"шашлык\",\"date\":\"2026-12-20\",\"amount\":\"2100\",\"payer\":\"Саша\"}],\"action\":\"purchase\"}"
+      }
+    ]
+  },
+  "expense-trip-3-step-4": {
+    "input": "и шоколадки 600 на самом деле",
+    "model": "qwen/qwen3.8-flash",
+    "content": "Сочи\nБыло: 21.12.2026 · шоколадки · 900 ₽\nОплата: Олег.\nСтанет: 21.12.2026 · шоколадки · 600 ₽\nОплата: Олег.\nСохранить?\n\n",
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"account\": \"Сочи\", \"action\": \"edit_purchase\", \"purchases\": \n[{\"description\": \"шоколадки\", \"number\": 2, \"amount\": \"600\"}]\n\n}"
+      }
+    ]
+  },
+  "expense-trip-5-step-5": {
+    "input": "а в Казань я забыла добавить парковку 800",
+    "model": "anthropic/claude-haiku-5.5",
+    "content": null,
+    "calls": [
+      {
+        "tool": "assistant_reply",
+        "arguments": "{\"topic\": \"clarify\"}"
+      }
+    ],
+    "retry_calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"action\": \"purchase\", \"account\": \"Казань\", \"purchases\": \n[{\"description\": \"парковка\", \"amount\": \"800\", \"payer\": \"я\"}]\n\n}"
+      }
+    ]
+  },
+  "expense-trip-5-step-6": {
+    "input": "я 900 сувениры только для нас с Катей",
+    "model": "google/gemini-3.1-flash-lite",
+    "content": null,
+    "calls": [
+      {
+        "tool": "expense_intent",
+        "arguments": "{\"purchases\":[{\"splitEvidence\":\"только для нас с Катей\",\"people\":[\"я\",\"Катя\"],\"amount\":\"900\",\"description\":\"сувениры\"}],\"action\":\"purchase\",\"account\":\"Питер\"}"
+      }
+    ]
+  }
+}
