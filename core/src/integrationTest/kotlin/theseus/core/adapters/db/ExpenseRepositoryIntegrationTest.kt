@@ -573,6 +573,42 @@ class ExpenseRepositoryIntegrationTest {
         }
 
     @Test
+    fun `REST keeps the local addition date only after explicitly choosing new expenses`() =
+        testApplication {
+            val owner = owner(8979)
+            val addedAt = Instant.parse("2026-12-19T22:00:00Z")
+            val clock = Clock.fixed(addedAt, ZoneOffset.UTC)
+            val repository = ExposedExpenseRepository(db, clock)
+            val api = ExpenseApi(ExpenseService(repository, clock), DatabaseOperations(db), clock)
+            application { routing { api.install(this) } }
+
+            val created = create(owner.id)
+            val account = created.account
+            expenses.addPurchases(owner.id, account.revision(), listOf(purchase(created, 100_001)))
+            for ((name, policy) in listOf("Оля" to null, "Лена" to true, "Ира" to false)) {
+                val version = ledger(owner.id, account.id).account.version
+                val field = policy?.let { ""","include_previous_expenses":$it""" }.orEmpty()
+                val response =
+                    client.post("/internal/v1/expenses/${owner.id}") {
+                        contentType(ContentType.Application.Json)
+                        header("Idempotency-Key", UUID.randomUUID().toString())
+                        setBody(
+                            """{"action":"add_person","account":${account.id},"version":$version,"names":["$name"],
+                               "confirmed_at":"$addedAt"$field}""",
+                        )
+                    }
+                assertEquals(200, response.status.value, name)
+                val result = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+                val people = result.getValue("people").jsonArray
+                val member = people.last().jsonObject
+                val expected = LocalDate.of(2026, 12, 20).takeIf { policy == false }
+                assertEquals(expected?.toString(), member["new_expenses_since"]?.jsonPrimitive?.content)
+                val storedMember = ledger(owner.id, account.id).participants.last()
+                assertEquals(expected, storedMember.newExpensesSince)
+            }
+        }
+
+    @Test
     fun `REST checks owner and version and returns the original receipt on retry`() =
         testApplication {
             val owner = owner(8011)

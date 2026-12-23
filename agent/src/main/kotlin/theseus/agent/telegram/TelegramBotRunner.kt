@@ -165,7 +165,7 @@ class TelegramBotRunner(
                 val sent =
                     bot.sendTextMessage(
                         ChatId(RawChatId(chatId)),
-                        chunk,
+                        chunk.withTelegramSpacing(),
                         parseMode = html?.let { HTMLParseMode },
                         replyMarkup = if (index == 0) keyboard else null,
                     )
@@ -173,7 +173,7 @@ class TelegramBotRunner(
                 recordReply(chatId, sent.messageId.long, eventId, part, operationKey)
             }
         }
-        reply.adminNotice?.let { bot.sendTextMessage(ChatId(RawChatId(adminChatId)), it) }
+        reply.adminNotice?.let { bot.sendTextMessage(ChatId(RawChatId(adminChatId)), it.withTelegramSpacing()) }
     }
 
     private suspend fun recordReply(
@@ -253,3 +253,6 @@ internal fun telegramChunks(
             offset = end
         }
     }
+
+/** Невидимый символ сохраняет пустую строку при обрезке пробелов в Telegram. */
+private fun String.withTelegramSpacing(): String = trimEnd('\r', '\n') + "\n\u200B"

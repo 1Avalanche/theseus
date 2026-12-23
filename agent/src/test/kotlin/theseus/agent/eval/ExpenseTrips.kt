@@ -54,7 +54,7 @@ import java.time.ZoneId
 import kotlin.time.Duration.Companion.minutes
 
 internal val tripCases =
-    listOf("Командировка", "Дача", "Сочи", "Казань", "Питер").mapIndexed { index, name ->
+    listOf("Командировка", "Дача", "Сочи", "Казань", "Питер", "Сочи: описание покупки").mapIndexed { index, name ->
         buildJsonObject {
             put("id", "expense-trip-${index + 1}")
             put("category", "expenses")
@@ -196,6 +196,7 @@ internal class TripDialogue(
                     "Сочи" -> sochi()
                     "Казань" -> kazan()
                     "Питер" -> petersburg()
+                    "Сочи: описание покупки" -> sochiDescription()
                     else -> error(name)
                 }
                 null
@@ -214,6 +215,13 @@ internal class TripDialogue(
         llm.next()
         failureKind = "scenario"
         return turn(Incoming("trip-${++sequence}", 1, text = text, replyMessageId = reply?.id), text)
+    }
+
+    suspend fun answerWithoutModel(text: String): TripMessage {
+        val requestsBefore = llm.requests
+        val answer = say(text)
+        tripCheck(llm.requests == requestsBefore, "Ответ на уточнение вызвал модель.")
+        return answer
     }
 
     suspend fun click(
@@ -295,8 +303,13 @@ internal class TripDialogue(
         return state
     }
 
+    suspend fun seedAccount(
+        name: String,
+        people: List<String>,
+    ): ExpenseLedger = repo.create(owner, NewExpenseAccount(name, people, 0), harness.clock.instant())
+
     suspend fun seedKazan() {
-        val state = repo.create(owner, NewExpenseAccount("Казань", listOf("Настя", "Лена", "Максим", "Дима"), 0), harness.clock.instant())
+        val state = seedAccount("Казань", listOf("Настя", "Лена", "Максим", "Дима"))
         val ids = state.participants.map { it.id }
 
         fun entry(

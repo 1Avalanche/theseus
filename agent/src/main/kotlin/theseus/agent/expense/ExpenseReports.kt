@@ -15,11 +15,12 @@ internal class ExpenseReports(
         val entries = purchases(snapshot).filter { person == null || it.number("payer") == person || person in it.shareAmounts() }
         val balances = snapshot.rows("balances").associateBy { it.requiredNumber("person") }
         val people = ExpensePeople(snapshot)
+        val account = snapshot.obj("account")
         val sections =
             snapshot
                 .rows("people")
                 .filter { person == null || it.number("id") == person }
-                .flatMap { row -> participant(row, balances[row.requiredNumber("id")], people, entries) }
+                .flatMap { row -> participant(row, balances[row.requiredNumber("id")], people, entries, account) }
         val blocks =
             listOf(
                 render.heading(snapshot, "button.person"),
@@ -35,12 +36,13 @@ internal class ExpenseReports(
         if (person != null) return participants(snapshot, person)
         val entries = purchases(snapshot)
         val people = ExpensePeople(snapshot)
+        val account = snapshot.obj("account")
         val sections =
             entries.withIndex().groupBy { it.value.string("date") }.flatMap { (date, purchases) ->
                 val heading =
                     render.html(
                         "report_day",
-                        "date" to expenseDate(date),
+                        "date" to render.date(date, account),
                         "total" to money(purchases.sumOf { it.value.requiredNumber("total") }),
                     )
                 val operations =
@@ -57,10 +59,7 @@ internal class ExpenseReports(
                         ExpenseBlock(detail, setOf(index + 1))
                     }
                 expenseBlockPages(operations, separator = "\n\n", limit = REPORT_SECTION_LIMIT)
-                    .mapIndexed { index, page ->
-                        val title = if (index == 0) heading else render.html("journal_day", "date" to expenseDate(date))
-                        page.copy(html = "$title\n\n${page.html}")
-                    }
+                    .map { page -> page.copy(html = "<blockquote expandable>$heading\n\n${page.html}</blockquote>") }
             }
         val blocks =
             listOf(
@@ -75,6 +74,7 @@ internal class ExpenseReports(
         balance: JsonObject?,
         people: ExpensePeople,
         entries: List<JsonObject>,
+        account: JsonObject,
     ): List<ExpenseBlock> {
         val id = row.requiredNumber("id")
         val header =
@@ -87,7 +87,7 @@ internal class ExpenseReports(
             )
         val status = if (row.boolean("active")) "" else "\n" + render.html("report_person_inactive")
         val summary = "$header$status\n$amounts"
-        val details = entries.mapIndexedNotNull { index, entry -> participantEntry(entry, index + 1, id, people) }
+        val details = entries.mapIndexedNotNull { index, entry -> participantEntry(entry, index + 1, id, people, account) }
         val quotes =
             expenseBlockPages(details, separator = "\n\n", limit = REPORT_SECTION_LIMIT).map { part ->
                 part.copy(html = "<blockquote expandable>${render.html("report_details")}\n${part.html}</blockquote>")
@@ -101,13 +101,14 @@ internal class ExpenseReports(
         number: Int,
         person: Long,
         people: ExpensePeople,
+        account: JsonObject,
     ): ExpenseBlock? {
         val paid = row.number("total")?.takeIf { row.number("payer") == person }
         val share = row.shareAmounts()[person]
         if (paid == null && share == null) return null
         val details =
             listOfNotNull(
-                expenseDate(row.string("date")),
+                render.date(row.string("date"), account),
                 paid?.let { render.text("report_detail_paid", "amount" to money(it)) },
                 share?.let { render.text("report_detail_share", "amount" to money(it)) },
             )

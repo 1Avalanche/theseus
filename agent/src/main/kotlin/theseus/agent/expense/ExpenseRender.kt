@@ -13,13 +13,17 @@ import theseus.agent.texts.Texts
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.text.NumberFormat
+import java.time.Clock
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Suppress("TooManyFunctions") // Общие шаблоны и форматирование экранов счёта.
 internal class ExpenseRender(
     private val texts: Texts,
+    private val clock: Clock,
 ) {
     fun text(
         key: String,
@@ -40,9 +44,28 @@ internal class ExpenseRender(
         text(
             "account_line",
             "name" to account.string("name").orEmpty(),
-            "date" to displayDate(account.string("created_at")),
+            "date" to
+                account
+                    .string("created_at")
+                    ?.let { formatDate(Instant.parse(it).atZone(zone(account)).toLocalDate(), account) }
+                    .orEmpty(),
             "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
         )
+
+    fun date(
+        value: String?,
+        account: JsonObject,
+    ): String = value?.let { formatDate(LocalDate.parse(it), account) }.orEmpty()
+
+    private fun formatDate(
+        date: LocalDate,
+        account: JsonObject,
+    ): String {
+        val currentYear = clock.instant().atZone(zone(account)).year
+        return date.format(if (date.year == currentYear) currentYearFormat else otherYearFormat)
+    }
+
+    private fun zone(account: JsonObject): ZoneId = account.string("timezone")?.let(ZoneId::of) ?: clock.zone
 
     fun groupDeletion(
         scope: String,
@@ -106,7 +129,12 @@ internal class ExpenseRender(
                 }
             } else {
                 val labels = ExpensePeople(snapshot)
-                val names = people.joinToString(", ") { person -> labels.label(person.requiredNumber("id")) }
+                val names =
+                    people.joinToString(", ") { person ->
+                        val name = labels.label(person.requiredNumber("id"))
+                        val since = person.string("new_expenses_since")?.let { LocalDate.parse(it).format(shortDateFormat) }
+                        if (since == null) name else text("summary_participant_since", "name" to name, "date" to since)
+                    }
                 listOfNotNull(escapeExpenseHtml(names).takeIf(String::isNotBlank), text("no_purchases").takeIf { purchases == 0L })
             }
         return listOf(title, header) + details
@@ -202,7 +230,11 @@ internal class ExpenseRender(
                     )
             }
         val dated =
-            if (showDate) "<i>" + escapeExpenseHtml(expenseDate(row.string("date"))) + "</i>\n" + operation else operation
+            if (showDate) {
+                "<i>" + escapeExpenseHtml(date(row.string("date"), snapshot.obj("account"))) + "</i>\n" + operation
+            } else {
+                operation
+            }
         return if (row.boolean("voided")) "<s>$dated</s>\n<i>" + text("voided") + "</i>" else dated
     }
 
@@ -229,12 +261,10 @@ internal class ExpenseRender(
     }
 }
 
-private val displayFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
-private val expenseDateFormat = DateTimeFormatter.ofPattern("d MMMM uuuu", Locale.forLanguageTag("ru-RU"))
-
-internal fun displayDate(value: String?): String = value?.substringBefore('T')?.let { LocalDate.parse(it).format(displayFormat) }.orEmpty()
-
-internal fun expenseDate(value: String?): String = value?.let { LocalDate.parse(it).format(expenseDateFormat) }.orEmpty()
+private val russian = Locale.forLanguageTag("ru-RU")
+private val currentYearFormat = DateTimeFormatter.ofPattern("d MMMM, EEEE", russian)
+private val otherYearFormat = DateTimeFormatter.ofPattern("d MMMM uuuu, EEEE", russian)
+private val shortDateFormat = DateTimeFormatter.ofPattern("dd.MM.uu")
 
 internal fun JsonObject.shareAmounts(): Map<Long, Long> =
     rows("shares").associate { it.requiredNumber("person") to it.requiredNumber("kopecks") }

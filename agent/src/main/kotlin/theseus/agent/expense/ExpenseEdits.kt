@@ -14,8 +14,9 @@ internal fun ExpenseRender.edit(
     val newTitle = after.string("description") ?: oldTitle
     val name = if (number == null) oldTitle else text("edit_number", "number" to number.toString(), "name" to oldTitle)
     val title = if (oldTitle == newTitle) html("edit_entry", "name" to name) else html("edit_renamed", "old" to name, "new" to newTitle)
-    val oldDate = expenseDate(before.string("date"))
-    val newDate = expenseDate(after.string("date"))
+    val account = snapshot.obj("account")
+    val oldDate = date(before.string("date"), account)
+    val newDate = date(after.string("date"), account)
     val amountKey = if (purchase) "total" else "kopecks"
     val oldAmount = before.requiredNumber(amountKey)
     val newAmount = after.requiredNumber(amountKey)

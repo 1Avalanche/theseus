@@ -54,6 +54,25 @@ internal suspend fun TripDialogue.sochi() {
     tripCheck(paid == mapOf("Олег" to 210000L, "Настя" to 300000L, "Оля" to 0L), "Неверные плательщики в Сочи.")
 }
 
+internal val sochiDescriptionPeople = listOf("Настя", "Дима", "Катя", "Маша", "Саша")
+
+internal suspend fun TripDialogue.sochiDescription() {
+    seedAccount("Сочи", sochiDescriptionPeople)
+    val question = say("Сочи - Саша оплатил 3000")
+    tripCheck(question.reply.text == "За что заплатили?" && question.reply.buttons.isEmpty(), "Ожидался вопрос об описании покупки.")
+    ledger("Сочи", 0, 0)
+
+    val card = answerWithoutModel("За ресторан")
+    tripCheck(
+        listOf("Сочи", "ресторан", "3 000 ₽", "Саша").all { it in card.reply.text },
+        "В карточке ожидались счёт «Сочи», описание «ресторан», 3 000 ₽ и плательщик Саша.",
+    )
+    ledger("Сочи", 0, 0)
+    click(card, "Сохранить")
+    val saved = ledger("Сочи", 3000, 1)
+    tripCheck(saved.purchases.single().description == "ресторан", "Описание в БД должно совпадать с ответом на уточнение.")
+}
+
 internal suspend fun TripDialogue.kazan() {
     val card = save("новый счет Казань. создай плиз, нас четверо - я, Лена, Максим и Дима")
     ledger("Казань", 0, 0)

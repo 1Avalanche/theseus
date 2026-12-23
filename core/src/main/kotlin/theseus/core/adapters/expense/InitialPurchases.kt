@@ -25,7 +25,7 @@ internal fun ExpenseLedger.withProposedParticipants(request: ExpenseRequest): Ex
             added[it].id
         }
     val proposed =
-        if (request.includePreviousExpenses) includeParticipantsInHistory(added) else copy(participants = participants + added)
+        if (request.includePreviousExpenses == true) includeParticipantsInHistory(added) else copy(participants = participants + added)
     return proposed.copy(account = account.copy(ownerParticipantId = owner ?: account.ownerParticipantId))
 }
 

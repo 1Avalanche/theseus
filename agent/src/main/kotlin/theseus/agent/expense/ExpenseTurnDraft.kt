@@ -14,6 +14,7 @@ private val spacedSeparator = Regex("""(?iuU)\p{L}(?<!минус)[ \t]+([-–—
 private val amountInText = Regex("""(?U)(?<![\d.,:])($AMOUNT)(?![\d.,:])""")
 private val freePurchase = Regex("""(?iuU)\bбесплатно\b""")
 private val unitPrice = Regex("""(?iuU)\bпо\s+($AMOUNT)(?![\d.,])(?:\s*$RUBLES)?(\s+(?:с|на)\s+человека\b)?""")
+private val paymentWithoutSubject = Regex("""(?U)\s+(?:(?:за|о)?платил[аи]?|отдал[аи]?)\s+$AMOUNT(?:\s*$RUBLES)?""")
 
 /** Уточняем только поля, которые однозначно восстанавливаются из сообщения и справочника счёта. */
 internal fun ToolCall.withExpenseTurnFacts(
@@ -39,12 +40,29 @@ internal fun ToolCall.withExpenseTurnFacts(
     val purchase =
         if (intent.action == "purchase" && single != null) {
             val perPerson = single.withPricePerPerson(text)
-            listOf(perPerson.withDefaultPeople(text, context))
+            listOf(perPerson.withDefaultPeople(text, context).withGroundedDescription(text, intent.account ?: context?.string("name")))
         } else {
             priced
         }
     val updated = intent.copy(purchases = purchase)
     return if (updated == parsed) this else copy(argumentsJson = Json.encodeToString(updated))
+}
+
+/** В короткой фразе об оплате все слова могут относиться к счёту, плательщику и сумме. */
+private fun PurchaseIntent.withGroundedDescription(
+    text: String,
+    account: String?,
+): PurchaseIntent {
+    val label = payer?.normalizedExpenseName()?.takeIf(String::isNotEmpty) ?: return this
+    if (description.isNullOrBlank()) return this
+    val message = text.normalizedExpenseName().trimEnd('.', '!')
+    val prefix =
+        account?.let {
+            val name = Regex.escape(it.normalizedExpenseName())
+            Regex("""(?U)^[«"“]?$name[»"”]?\s*[-–—:]\s*""")
+        }
+    val payment = prefix?.replaceFirst(message, "") ?: message
+    return if (paymentWithoutSubject.matches(payment.removePrefix(label))) copy(description = null) else this
 }
 
 private fun PurchaseIntent.withDefaultPeople(

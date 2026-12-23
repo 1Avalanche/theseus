@@ -15,6 +15,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import theseus.agent.core.CoreUser
@@ -39,6 +40,7 @@ import theseus.agent.system.finishWithParts
 import theseus.agent.telegram.TelegramBotRunner
 import theseus.agent.texts.Texts
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
@@ -229,6 +231,72 @@ class ExpenseCorrectionTest {
         }
 
     @Test
+    fun `description completes the delivered purchase draft with or without a quote`() =
+        runTest {
+            for (quote in listOf(null, 501L)) {
+                val store = InMemoryAgentStore()
+                val core = FixtureCore(accountName = "Сочи")
+                val flow = flow(core, store)
+                val dialogs = FakeDialogs()
+                val llm =
+                    FakeLlm(
+                        ChatMessage(
+                            Role.ASSISTANT,
+                            null,
+                            listOf(
+                                ToolCall(
+                                    "purchase",
+                                    EXPENSE_TOOL,
+                                    """{"action":"purchase","account":"Сочи","purchases":[{"amount":"3000","payer":"Саша"}]}""",
+                                ),
+                            ),
+                        ),
+                        ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("ask", "assistant_reply", """{"topic":"clarify_expense"}"""))),
+                    )
+
+                val draft = requireNotNull(handler(llm, flow, dialogs).handleReply(user.chatId, "Сочи - Саша оплатил 3000", "draft"))
+                assertEquals("За что заплатили?", draft.text)
+                deliver(flow, store, "draft", draft, 501)
+
+                val restarted = flow(core, store)
+                val reply = requireNotNull(handler(llm, restarted, dialogs).handleReply(user.chatId, "За ресторан", "description", quote))
+                assertEquals(listOf("Сохранить", "Отмена"), reply.buttons.flatten().map { it.text }, reply.text)
+                val preview = core.requests.single { it.boolean("preview") }
+                assertEquals(8L, preview.number("account"))
+                val purchase = preview.rows("purchases").single()
+                assertEquals("ресторан", purchase.string("description"))
+                assertEquals(300_000L, purchase.number("kopecks"))
+                assertEquals(12L, purchase.number("payer"))
+                assertEquals("2026-07-12", purchase.string("date"))
+                assertEquals(1, llm.requests.size)
+                assertTrue(core.commits.isEmpty())
+
+                val save = reply.buttons.flatten().single { it.text == "Сохранить" }
+                val saved = restarted.callback(Incoming("save", user.chatId, callback = save.data), user)
+                assertEquals("Сохранено", saved.text)
+                assertEquals(1, core.commits.size)
+            }
+        }
+
+    @Test
+    fun `description continuation ignores a new expense and an expired draft`() =
+        runTest {
+            val store = InMemoryAgentStore()
+            val core = FixtureCore()
+            val flow = flow(core, store)
+            val raw = """{"action":"purchase","purchases":[{"amount":"3000","payer":"Саша"}]}"""
+            val draft = flow.intent(user, "draft", raw, null, now)
+            deliver(flow, store, "draft", draft, 501)
+            val link = requireNotNull(flow.link(user, 501))
+
+            assertNull(flow.continueDraft(user, "new", "За такси Саша заплатил 500", link))
+            val later = flow(core, store, Clock.offset(clock, Duration.ofHours(1)))
+            assertNull(later.continueDraft(user, "late", "За ресторан", link))
+            assertTrue(core.requests.none { it.boolean("preview") })
+            assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
     fun `amount alone completes a repayment draft`() =
         runTest {
             val store = InMemoryAgentStore()
@@ -267,7 +335,7 @@ class ExpenseCorrectionTest {
         val runner = TelegramBotRunner(bot, mockk(), mockk(), store, mockk(), 1, expenses = flow)
         runner.send(user.chatId, requireNotNull(store.findEvent(event)?.reply).copy(parts = emptyList()), event)
         val html = reply.parts.single().html
-        assertEquals(html ?: reply.text, request.captured.text)
+        assertEquals((html ?: reply.text) + "\n\u200B", request.captured.text)
         assertEquals(html?.let { HTMLParseMode }, request.captured.parseMode)
         store.delivered(event)
     }
@@ -297,11 +365,13 @@ class ExpenseCorrectionTest {
     private class FixtureCore(
         private val savedPurchaseAmount: Long = 120_550,
         description: String = "домик",
+        accountName: String = "Дача",
     ) : SystemCore {
         val requests = mutableListOf<JsonObject>()
         val commits = mutableListOf<UUID>()
         private val account =
-            json("""{"id":8,"name":"Дача","timezone":"Europe/Moscow","version":2,"owner_participant":10}""")
+            json("""{"id":8,"name":"$accountName","timezone":"Europe/Moscow","version":2,"owner_participant":10}""")
+        private val dialogContext = json("""{"accounts":[{"name":"$accountName"}]}""")
         private val people =
             """[{"id":10,"name":"Маша","active":true},{"id":11,"name":"Аня","active":true},{"id":12,"name":"Саша","active":true}]"""
         private val state =
@@ -325,7 +395,7 @@ class ExpenseCorrectionTest {
                 when {
                     request.boolean("preview") -> preview(request)
                     request.string("action") == "accounts" -> json("""{"accounts":[$account]}""")
-                    request.string("action") == "dialog_context" -> json("""{"accounts":[{"name":"Дача"}]}""")
+                    request.string("action") == "dialog_context" -> dialogContext
                     request.string("action") == "snapshot" -> state
                     request.string("action") == "purchase_entry" -> saved
                     request.string("action") == "journal" -> {

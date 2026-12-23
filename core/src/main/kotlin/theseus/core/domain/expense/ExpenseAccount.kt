@@ -45,6 +45,7 @@ data class ExpenseParticipant(
     val name: String,
     val position: Int,
     val active: Boolean = true,
+    val newExpensesSince: LocalDate? = null,
 ) {
     init {
         require(name.isNotBlank())

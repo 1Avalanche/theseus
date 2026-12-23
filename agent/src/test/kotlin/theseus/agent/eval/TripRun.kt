@@ -15,7 +15,7 @@ import theseus.agent.llm.ToolCall
 
 internal val stagedTrips by lazy {
     tripCases.flatMapIndexed { index, case ->
-        (1..listOf(3, 4, 5, 6, 8)[index]).map { step ->
+        (1..listOf(3, 4, 5, 6, 8, 2)[index]).map { step ->
             JsonObject(case + mapOf("id" to JsonPrimitive("${case.string("id")}-step-$step"), "step" to JsonPrimitive(step)))
         }
     }
@@ -47,6 +47,8 @@ internal class TripRun(
         private set
     var step = 0
         private set
+    var requests = 0
+        private set
 
     fun next() {
         if (target == step) throw StepComplete()
@@ -55,6 +57,7 @@ internal class TripRun(
     }
 
     override suspend fun complete(request: LlmRequest): LlmResponse {
+        requests++
         if (target == null || step == target) {
             val result = client.complete(request)
             if (request.role == "main") {

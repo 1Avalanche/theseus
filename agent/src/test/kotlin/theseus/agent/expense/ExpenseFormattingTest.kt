@@ -10,10 +10,14 @@ import org.junit.jupiter.api.Test
 import org.xml.sax.InputSource
 import theseus.agent.texts.Texts
 import java.io.StringReader
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import javax.xml.parsers.DocumentBuilderFactory
 
 class ExpenseFormattingTest {
-    private val render = ExpenseRender(Texts.load("expense/texts.properties"))
+    private val clock = Clock.fixed(Instant.parse("2026-12-23T12:00:00Z"), ZoneOffset.UTC)
+    private val render = ExpenseRender(Texts.load("expense/texts.properties"), clock)
     private val snapshot =
         json(
             """{"account":{"id":8,"name":"Дача & <все> {section}"},"total":2900000,"count":7,"operation_count":8,
@@ -64,7 +68,7 @@ class ExpenseFormattingTest {
         val html = render.edit(snapshot, purchase, updated, 4).joinToString("\n\n")
         val text = parsedText(html)
         assertTrue(text.contains("№4. Кофе <&> → Чай"))
-        assertTrue(text.contains("Дата: 21 декабря 2026 → 22 декабря 2026"))
+        assertTrue(text.contains("Дата: 21 декабря, понедельник → 22 декабря, вторник"))
         assertTrue(text.contains("Оплата: Паша → Настя"))
         assertTrue(text.contains("Сумма: 750 ₽ → 1 243,50 ₽"))
         assertTrue(text.contains("Доля · Оля: 250 ₽ → —"))

@@ -46,6 +46,26 @@ class ExpenseReportsTest {
         )
 
     @Test
+    fun `card dates use account time zone and omit only the current year`() {
+        val midnight = Clock.fixed(Instant.parse("2026-12-31T22:00:00Z"), ZoneOffset.UTC)
+        val render = ExpenseRender(Texts.load("expense/texts.properties"), midnight)
+        val account = snapshot.obj("account")
+        assertEquals("1 января, пятница", render.date("2027-01-01", account))
+        assertEquals("31 декабря 2026, четверг", render.date("2026-12-31", account))
+        assertEquals("1 августа 2023, вторник", render.date("2023-08-01", account))
+        assertEquals("Дача · 1 января, пятница · открыт", render.accountLabel(account.with("created_at", midnight.instant().toString())))
+    }
+
+    @Test
+    fun `summary shows a short date only for participants marked as joining for new expenses`() {
+        val render = ExpenseRender(Texts.load("expense/texts.properties"), clock)
+        val people = snapshot.rows("people")
+        val updatedPeople = people.dropLast(1) + people.last().with("new_expenses_since", "2026-12-23")
+        val withLateMember = JsonObject(snapshot + ("people" to JsonArray(updatedPeople)))
+        assertEquals("Маша, Аня, Саша (с 23.12.26)", render.summary(withLateMember, "brief").last())
+    }
+
+    @Test
     fun `one message creates a single confirmation for the account and three purchases`() =
         runTest {
             val core = FixtureCore()
@@ -261,16 +281,25 @@ class ExpenseReportsTest {
                 ),
                 user,
             )
+            assertEquals(
+                listOf("По участникам", "По датам", "Финальный подсчёт", "Все операции", "В архив", "Удалить счёт"),
+                main.buttons.map { it.single().text },
+            )
             val person = click(main, "По участникам")
             val dates = click(main, "По датам")
             val final = click(main, "Финальный подсчёт")
             assertTrue(person.text.contains("Саша · 0 ₽\nОплачено: 700 ₽\nДоля расходов: 100 ₽"), person.text)
-            assertTrue(person.text.contains("1. Пляж\n10 июля 2026 · Оплачено: 700 ₽"), person.text)
-            assertTrue(person.text.contains("1. Пляж\n10 июля 2026 · Доля: 350 ₽"), person.text)
+            assertTrue(person.text.contains("1. Пляж\n10 июля, пятница · Оплачено: 700 ₽"), person.text)
+            assertTrue(person.text.contains("1. Пляж\n10 июля, пятница · Доля: 350 ₽"), person.text)
             assertTrue(requireNotNull(person.parts.single().html).contains("<blockquote expandable>"))
             assertTrue(dates.text.startsWith("Дача / По датам\n\nОбщие расходы: 1 000 ₽"))
-            assertTrue(dates.text.contains("10 июля 2026 · 700 ₽\n\n1. Пляж — 700 ₽\nОплата: Саша"), dates.text)
-            assertTrue(dates.text.contains("11 июля 2026 · 300 ₽\n\n2. Еда — 300 ₽\nОплата: Маша"), dates.text)
+            assertTrue(dates.text.contains("10 июля, пятница · 700 ₽\n\n1. Пляж — 700 ₽\nОплата: Саша"), dates.text)
+            assertTrue(dates.text.contains("11 июля, суббота · 300 ₽\n\n2. Еда — 300 ₽\nОплата: Маша"), dates.text)
+            val datesHtml = requireNotNull(dates.parts.single().html)
+            assertTrue(datesHtml.contains("<blockquote expandable><i>10 июля, пятница</i> · <b>700 ₽</b>\n\n1. Пляж"))
+            assertTrue(datesHtml.contains("<blockquote expandable><i>11 июля, суббота</i> · <b>300 ₽</b>\n\n2. Еда"))
+            flow.sent(user.id, user.chatId, 504, dates.parts.single().operationKey)
+            assertEquals(listOf(1, 2), flow.link(user, 504)?.entries?.map { it.number })
             assertFalse(main.text.contains("→"))
             assertTrue(final.text.contains("Маша → Саша\n350 ₽"))
             assertTrue(final.text.contains("1 перевод на общую сумму 350 ₽."))
