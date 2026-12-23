@@ -40,7 +40,7 @@ internal data class ExpenseAmountChange(
             when {
                 number == null -> link.entries.singleOrNull()
                 link.view == "journal" || link.view == "report" && link.entries.any { it.description != null } ->
-                    link.entries.getOrNull(number - 1)
+                    link.entry(number)
                 else -> null
             }
         return entry?.takeIf { kind == null || it.kind == kind }
@@ -77,11 +77,11 @@ internal fun ExpenseIntent.withEditTarget(
         link.entries.mapIndexedNotNull { index, row ->
             val label = row.description?.normalizedExpenseName()?.takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
             val match = Regex("""(?U)(?<![\p{L}\d])${Regex.escape(label)}(?![\p{L}\d])""")
-            (index + 1).takeIf { row.kind == "purchase" && match.containsMatchIn(input) }
+            (row.number ?: index + 1).takeIf { row.kind == "purchase" && match.containsMatchIn(input) }
         }
     val unique = mentioned.singleOrNull() ?: return this
     if (listOfNotNull(number?.toLong(), nestedNumber).any { it != unique.toLong() }) clarify("entry")
-    val label = link.entries[unique - 1].description
+    val label = link.entry(unique)?.description
     if (patch.description != null && patch.description.normalizedExpenseName() != label?.normalizedExpenseName()) return this
     return copy(number = unique, purchases = listOf(patch.copy(description = null)))
 }
@@ -123,7 +123,7 @@ private data class AmountEdit(
 
 private fun ToolCall.amountEdit(link: ExpenseLink): AmountEdit? {
     val intent = expenseIntent() ?: return null
-    val row = link.entries.getOrNull((intent.number ?: 0) - 1) ?: return null
+    val row = intent.number?.let(link::entry) ?: return null
     val item = intent.purchases.singleOrNull() ?: return null
     if (intent.action != "edit_purchase" || row.kind != "purchase" || row.description.isNullOrBlank()) return null
     if (item.description != null && item.description != row.description) return null

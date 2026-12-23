@@ -3,9 +3,11 @@ package theseus.agent.expense
 import dev.inmo.tgbotapi.bot.TelegramBot
 import dev.inmo.tgbotapi.requests.send.SendTextMessage
 import dev.inmo.tgbotapi.types.MessageId
+import dev.inmo.tgbotapi.types.message.HTMLParseMode
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -182,7 +184,7 @@ class ExpenseCorrectionTest {
             val buttons =
                 turns.mapIndexed { index, (quote, text) ->
                     val reply = requireNotNull(handler.handleReply(user.chatId, text, "edit-$index", quote))
-                    assertTrue(reply.text.contains("Было:") && reply.text.contains("Станет:") && reply.text.contains("1 300 ₽"), reply.text)
+                    assertTrue(reply.text.contains("Сумма: 1 200 ₽ → 1 300 ₽"), reply.text)
                     reply.buttons.flatten().single { it.text == "Сохранить" }
                 }
             val stale =
@@ -260,9 +262,13 @@ class ExpenseCorrectionTest {
         store.beginEvent(EventSnapshot(Incoming(event, user.chatId), user, null))
         store.finishWithParts(event, reply)
         val bot = mockk<TelegramBot>()
-        coEvery { bot.execute(any<SendTextMessage>()) } returns mockk { every { messageId } returns MessageId(message) }
+        val request = slot<SendTextMessage>()
+        coEvery { bot.execute(capture(request)) } returns mockk { every { messageId } returns MessageId(message) }
         val runner = TelegramBotRunner(bot, mockk(), mockk(), store, mockk(), 1, expenses = flow)
-        runner.send(user.chatId, requireNotNull(store.findEvent(event)?.reply), event)
+        runner.send(user.chatId, requireNotNull(store.findEvent(event)?.reply).copy(parts = emptyList()), event)
+        val html = reply.parts.single().html
+        assertEquals(html ?: reply.text, request.captured.text)
+        assertEquals(html?.let { HTMLParseMode }, request.captured.parseMode)
         store.delivered(event)
     }
 

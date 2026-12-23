@@ -32,7 +32,7 @@ class ExpenseFlow(
     private val render = ExpenseRender(texts)
     private val cards = ExpenseCards(store, render)
     private val confirmations = ExpenseConfirmations(cards, render, clock, ::read)
-    private val reports = ExpenseReports(cards, render, clock)
+    private val reports = ExpenseReports(cards, render)
     internal val intentTool = ExpenseIntentTool()
 
     internal fun isTopic(text: String): Boolean = expenseWords.containsMatchIn(text)
@@ -203,7 +203,7 @@ class ExpenseFlow(
                         put("repayment", drafts.repayment(RepaymentIntent(amount = amount), row))
                     }
                 }
-            confirmations.preview(user, event, body)
+            confirmations.preview(user, event, body, entryNumber = change.number)
         }
     }
 
@@ -533,6 +533,7 @@ class ExpenseFlow(
             "preview" -> confirmations.preview(user, event, body)
             "view" -> summary(user, event, snapshot(user, body.requiredNumber("account")), body.string("view") ?: "brief")
             "person" -> reports.report(read(user, request("report", body.requiredNumber("account"))), body.requiredNumber("person"))
+            "report_page" -> reportPage(user, event, body)
             "journal" -> journal(user, event, body)
             "accounts" -> accountList(user, event, body, render.text("title"))
             else -> clarify("stale")
@@ -699,7 +700,7 @@ class ExpenseFlow(
             }
         val duplicate = active.rows("accounts").any { it.string("name")?.normalizedExpenseName() == name.normalizedExpenseName() }
         val heading = if (duplicate) render.text("create_another", "prompt" to prompt) else prompt
-        if (intent.purchases.isEmpty()) return confirmations.confirm(user, key, body, heading)
+        if (intent.purchases.isEmpty()) return confirmations.confirm(user, key, body, listOf(escapeExpenseHtml(heading)))
         val state = buildJsonObject { put("account", buildJsonObject { put("timezone", user.timezone) }) }
         return confirmations.initial(user, key, body, heading, InitialPurchases(intent, participants, state, source))
     }
@@ -727,9 +728,14 @@ class ExpenseFlow(
         val body = mutation(user, intent, snapshot, link, source)
         if (intent.action in peopleActions) {
             val label = intent.name ?: intent.person ?: throw ExpenseClarification("person")
-            return confirmations.confirm(user, key, body, render.text("person_change", "name" to label))
+            return confirmations.confirm(user, key, body, listOf(render.html("person_change", "name" to label)))
         }
-        return confirmations.preview(user, key, JsonObject(body + ("version" to JsonPrimitive(account.requiredNumber("version")))))
+        return confirmations.preview(
+            user,
+            key,
+            JsonObject(body + ("version" to JsonPrimitive(account.requiredNumber("version")))),
+            entryNumber = intent.number,
+        )
     }
 
     private suspend fun addParticipants(
@@ -762,7 +768,7 @@ class ExpenseFlow(
             return confirmations.askParticipantPolicy(user, key, PendingParticipantAddition(request, prompt))
         }
         return if (intent.purchases.isEmpty()) {
-            confirmations.confirm(user, key, request, prompt)
+            confirmations.confirm(user, key, request, listOf(escapeExpenseHtml(prompt)))
         } else {
             confirmations.preview(user, key, request, prompt)
         }
@@ -783,7 +789,7 @@ class ExpenseFlow(
                         "_source" to JsonPrimitive(source.toString()),
                     ),
             )
-        return confirmations.confirm(user, key, body, render.text("archived_draft", "name" to account.string("name").orEmpty()))
+        return confirmations.confirm(user, key, body, listOf(render.html("archived_draft", "name" to account.string("name").orEmpty())))
     }
 
     @Suppress("CyclomaticComplexMethod") // Независимые поля подтверждаемой команды.
@@ -880,9 +886,13 @@ class ExpenseFlow(
                 )
             }
             wire.string("action") in receiptActions -> {
-                cards.linked(BotReply(render.text("receipt")), ExpenseLink(targetId, wire.appliedEntries(reply), view = "receipt"))
+                cards.formatted(
+                    listOf(render.html("receipt")),
+                    emptyList(),
+                    ExpenseLink(targetId, wire.appliedEntries(reply), view = "receipt"),
+                )
             }
-            else -> summary(user, event, reply, "brief", prefix = render.text("saved"))
+            else -> summary(user, event, reply, "brief", prefix = render.text(accountResultText[wire.string("action")] ?: "saved"))
         }
     }
 
@@ -949,7 +959,8 @@ class ExpenseFlow(
             accounts.map {
                 AccountChoice(it.requiredNumber("id"), it.string("name").orEmpty(), view == "accounts")
             }
-        return cards.linked(BotReply(content, rows), ExpenseLink(choices = visible, view = view))
+        val heading = if (accounts.isEmpty()) escapeExpenseHtml(content) else "<b>" + escapeExpenseHtml(content) + "</b>"
+        return cards.formatted(listOf(heading), rows, ExpenseLink(choices = visible, view = view))
     }
 
     private suspend fun archiveMatches(
@@ -977,9 +988,8 @@ class ExpenseFlow(
         val account = snapshot.obj("account")
         val id = account.requiredNumber("id")
         when (view) {
-            "person" -> return reports.participants(user, key, snapshot)
-            "date" -> return reports.report(read(user, request("report", id)))
-            "final" -> return cards.linked(BotReply(render.summary(snapshot, view)), ExpenseLink(id, view = "summary"))
+            "person", "date" -> return reportPage(user, key, request("report", id).with("view", view))
+            "final" -> return cards.formatted(render.summary(snapshot, view), emptyList(), ExpenseLink(id, view = "summary"))
         }
         val views =
             listOf(listOf("person", "date"), listOf("final")).map { row ->
@@ -994,10 +1004,39 @@ class ExpenseFlow(
                 button(user, "$key:journal", "journal", "journal", request("journal", id)),
                 button(user, "$key:$action", action, "preview", request(action, id, account.requiredNumber("version"))),
             )
-        val content = listOfNotNull(prefix, render.summary(snapshot, view)).joinToString("\n")
+        val content = listOfNotNull(prefix?.let(::escapeExpenseHtml)) + render.summary(snapshot, view)
         val delete =
             button(user, "$key:delete", "delete_account", "preview", request("delete_account", id, account.requiredNumber("version")))
-        return cards.linked(BotReply(content, views + listOf(list) + listOf(listOf(delete))), ExpenseLink(id, view = "summary"))
+        return cards.formatted(content, views + listOf(list) + listOf(listOf(delete)), ExpenseLink(id, view = "summary"))
+    }
+
+    private suspend fun reportPage(
+        user: CoreUser,
+        key: String,
+        body: JsonObject,
+    ): BotReply {
+        val id = body.requiredNumber("account")
+        val snapshot = read(user, request("report", id))
+        val version = snapshot.obj("account").requiredNumber("version")
+        if (body.number("version")?.let { it != version } == true) {
+            return summary(user, key, snapshot, "brief", prefix = render.text("stale"))
+        }
+        val participants = body.string("view") == "person"
+        val report = if (participants) reports.participants(snapshot) else reports.report(snapshot)
+        val index = body.number("page")?.toInt() ?: 0
+        val part = report.parts.getOrNull(index) ?: clarify("stale")
+        val navigation =
+            listOfNotNull(
+                (index - 1 to "previous").takeIf { index > 0 },
+                (index + 1 to "next").takeIf { index < report.parts.lastIndex },
+            ).map { (page, label) ->
+                val next = JsonObject(body + mapOf("page" to JsonPrimitive(page), "version" to JsonPrimitive(version)))
+                button(user, "$key:$label", label, "report_page", next)
+            }
+        val back = if (participants) listOf(button(user, "$key:back", "back_account", "view", request("snapshot", id))) else emptyList()
+        val rows = listOf(navigation, back).filter { it.isNotEmpty() }
+        val reply = part.reply.copy(buttons = rows)
+        return reply.copy(parts = listOf(part.copy(reply = reply)))
     }
 
     private suspend fun journal(
@@ -1014,9 +1053,17 @@ class ExpenseFlow(
             }
         val account = page.obj("account")
         val entries = page.rows("entries")
-        val lines = entries.mapIndexed { index, entry -> "${index + 1}. ${render.entry(page, entry)}" }
+        val lines =
+            entries.withIndex().groupBy { it.value.string("date") }.flatMap { (date, group) ->
+                val day = render.html("journal_day", "date" to expenseDate(date))
+                group.map { (index, entry) ->
+                    val content = render.entry(page, entry, number = index + 1)
+                    if (index == group.first().index) "$day\n\n$content" else content
+                }
+            }
         val cursor = page.string("cursor")
-        val header = render.text("journal", "name" to account.string("name").orEmpty(), "total" to money(page.requiredNumber("total")))
+        val title = render.heading(page, "button.journal")
+        val total = render.html("journal_total", "total" to money(page.requiredNumber("total")))
         val buttons =
             if (cursor ==
                 null
@@ -1039,15 +1086,19 @@ class ExpenseFlow(
                 )
             }
         val content =
-            listOfNotNull(render.text("journal_refreshed").takeIf { refreshed }, header) +
-                lines.ifEmpty { listOf(render.text("empty_journal")) }
+            listOfNotNull(
+                render.html("journal_refreshed").takeIf { refreshed },
+                title,
+                total,
+                render.html("journal_reply").takeIf { entries.isNotEmpty() },
+            ) + lines.ifEmpty { listOf(render.text("empty_journal")) }
         val link =
             ExpenseLink(
                 account.requiredNumber("id"),
                 entries.map { EntryLink(requireNotNull(it.string("kind")), it.requiredNumber("id"), it.string("description")) },
                 view = "journal",
             )
-        return cards.linkedJournal(content, switches + buttons, link)
+        return cards.formatted(content, switches + buttons, link)
     }
 
     private suspend fun button(
@@ -1111,6 +1162,7 @@ class ExpenseFlow(
         val amountAnswer = Regex("""(?iuU)\s*$SUM\s*(?:₽|р|руб|рублей|рубля|рубль)?[.!]?\s*""")
         val negativeAmountAnswer = Regex("""(?iuU)^\s*(?:[-−]\s*|минус\s+)$SUM\s*(?:₽|р|руб|рублей|рубля|рубль)?[.!]?\s*$""")
         val receiptActions = setOf("purchase", "repayment", "edit_purchase", "edit_repayment", "void_purchase", "void_repayment")
+        val accountResultText = mapOf("archive" to "archive_done", "reopen" to "reopen_done")
         val editActions = setOf("edit_purchase", "edit_repayment")
         val cancelDraftAnswers = setOf("отмена", "не надо", "нет", "передумал", "передумала")
         val entryActions = editActions + setOf("void_purchase", "void_repayment")
@@ -1136,8 +1188,7 @@ private fun entryTarget(
     intent: ExpenseIntent,
     link: ExpenseLink?,
 ): EntryLink {
-    val rows = link?.entries.orEmpty()
-    val selected = if (intent.number == null) rows.singleOrNull() else rows.getOrNull(intent.number - 1)
+    val selected = link?.entry(intent.number)
     if (selected == null || !intent.action.endsWith(selected.kind)) throw ExpenseClarification("entry")
     return selected
 }

@@ -1,3 +1,5 @@
+@file:Suppress("TooManyFunctions") // Форматирование финансовых полей и доступ к снимку core.
+
 package theseus.agent.expense
 
 import kotlinx.serialization.json.JsonArray
@@ -9,31 +11,30 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import theseus.agent.texts.Texts
 import java.math.BigDecimal
+import java.math.BigInteger
 import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+@Suppress("TooManyFunctions") // Общие шаблоны и форматирование экранов счёта.
 internal class ExpenseRender(
     private val texts: Texts,
 ) {
-    fun confirmationPrompt(
-        action: String?,
-        duplicate: Boolean,
-        category: String,
-    ): String =
-        when (action) {
-            "archive" -> text("archive_confirm")
-            "reopen" -> text("reopen_confirm")
-            "void_purchase", "void_repayment" -> text("void_confirm")
-            "categorize" -> text("category_confirm", "name" to category)
-            else -> text(if (duplicate) "duplicate" else "confirm")
-        }
-
     fun text(
         key: String,
         vararg fields: Pair<String, String>,
     ): String = texts.get(key, fields.toMap())
+
+    fun html(
+        key: String,
+        vararg fields: Pair<String, String>,
+    ): String = text(key, *fields.map { (name, value) -> name to escapeExpenseHtml(value) }.toTypedArray())
+
+    fun heading(
+        snapshot: JsonObject,
+        section: String,
+    ): String = html("heading", "name" to snapshot.obj("account").string("name").orEmpty(), "section" to text(section))
 
     fun accountLabel(account: JsonObject): String =
         text(
@@ -63,11 +64,11 @@ internal class ExpenseRender(
                         } else {
                             text("delete_choice", "account" to name, "id" to it.requiredNumber("id").toString())
                         }
-                    "• $label"
+                    escapeExpenseHtml(label)
                 }
-            return listOf(text(key)) + entries.ifEmpty { listOf(text("group_empty_section")) }
+            return listOf("<b>" + text(key) + "</b>\n" + entries.ifEmpty { listOf(text("group_empty_section")) }.joinToString("\n"))
         }
-        return listOf(text("group_title.$scope")) +
+        return listOf("<b>" + text("group_title.$scope") + "</b>") +
             (if (scope == "all") section("group_active", true) else emptyList()) +
             section("group_archive", false) + listOf(text("group_warning.$scope"))
     }
@@ -75,30 +76,63 @@ internal class ExpenseRender(
     fun summary(
         snapshot: JsonObject,
         view: String,
-    ): String {
-        val name = snapshot.obj("account").string("name").orEmpty()
-        val count = snapshot.requiredNumber("count")
+    ): List<String> {
+        val final = view == "final"
+        val people = snapshot.rows("people")
+        val purchases = snapshot.requiredNumber("count")
+        val count = snapshot.number("operation_count") ?: purchases
         val header =
-            text(
+            html(
                 "summary",
-                "name" to name,
                 "total" to money(snapshot.requiredNumber("total")),
-                "count" to count.toString(),
-                "people" to snapshot.rows("people").size.toString(),
+                "count" to quantity("operations", count),
+                "people" to quantity("participants", people.size.toLong()),
             )
-        val people = ExpensePeople(snapshot)
-        val lines = if (view == "final") transferLines(snapshot, people, count > 0) else emptyList()
-        val noPurchases = if (count == 0L) listOf(text("no_purchases")) else emptyList()
-        return (listOf(header) + noPurchases + lines).joinToString("\n")
+        val title =
+            if (final) {
+                heading(snapshot, "button.final")
+            } else {
+                html("account_heading", "name" to snapshot.obj("account").string("name").orEmpty()) +
+                    if (snapshot.obj("account").string("archived_at") == null) "" else "\n<i>" + text("archived") + "</i>"
+            }
+        val details =
+            if (final) {
+                transferLines(snapshot).ifEmpty {
+                    if (count == 0L && snapshot.rows("balances").none { (it.number("sent") ?: 0) > 0 }) {
+                        listOf(text("no_purchases"))
+                    } else {
+                        listOf(text("settled"))
+                    }
+                }
+            } else {
+                val labels = ExpensePeople(snapshot)
+                val names = people.joinToString(", ") { person -> labels.label(person.requiredNumber("id")) }
+                listOfNotNull(escapeExpenseHtml(names).takeIf(String::isNotBlank), text("no_purchases").takeIf { purchases == 0L })
+            }
+        return listOf(title, header) + details
+    }
+
+    private fun quantity(
+        key: String,
+        count: Long,
+    ): String {
+        val form =
+            when {
+                count % 100 in 11..14 -> "many"
+                count % 10 == 1L -> "one"
+                count % 10 in 2..4 -> "few"
+                else -> "many"
+            }
+        return text("count.$key.$form", "count" to count.toString())
     }
 
     fun deletePreview(
         snapshot: JsonObject,
         count: Long,
-    ): String {
+    ): List<String> {
         val account = snapshot.obj("account")
         val header =
-            text(
+            html(
                 "delete_preview",
                 "name" to account.string("name").orEmpty(),
                 "state" to text(if (account.string("archived_at") == null) "active" else "archived"),
@@ -109,80 +143,113 @@ internal class ExpenseRender(
             if (snapshot.rows("transfers").isEmpty()) {
                 listOf(text("delete_no_debt"))
             } else {
-                transferLines(snapshot, ExpensePeople(snapshot), hasPurchases = false)
+                transferLines(snapshot)
             }
-        return (listOf(header) + debts + text("delete_confirm")).joinToString("\n")
+        return listOf(header) + debts + text("delete_confirm")
     }
 
-    private fun transferLines(
-        snapshot: JsonObject,
-        people: ExpensePeople,
-        hasPurchases: Boolean,
-    ): List<String> =
-        snapshot
-            .rows("transfers")
-            .map {
-                text(
+    private fun transferLines(snapshot: JsonObject): List<String> {
+        val transfers = snapshot.rows("transfers")
+        if (transfers.isEmpty()) return emptyList()
+        val people = ExpensePeople(snapshot)
+        val lines =
+            transfers.map {
+                html(
                     "transfer",
                     "from" to people.label(it.requiredNumber("from")),
                     "to" to people.label(it.requiredNumber("to")),
                     "amount" to money(it.requiredNumber("kopecks")),
                 )
-            }.ifEmpty {
-                val hasRepayments = snapshot.rows("balances").any { (it.number("sent") ?: 0) > 0 }
-                if (hasPurchases || hasRepayments) listOf(text("settled")) else emptyList()
             }
+        val footer =
+            html(
+                "transfer_total",
+                "count" to quantity("transfers", transfers.size.toLong()),
+                "total" to money(transfers.fold(BigInteger.ZERO) { sum, row -> sum + row.requiredNumber("kopecks").toBigInteger() }),
+            )
+        return listOf(html("transfer_heading") + "\n\n" + lines.first()) + lines.drop(1) + footer
+    }
 
     fun entry(
         snapshot: JsonObject,
         row: JsonObject,
-        compact: Boolean = false,
+        number: Int? = null,
+        showDate: Boolean = false,
+        draft: Boolean = false,
     ): String {
         val people = ExpensePeople(snapshot)
-        val day = displayDate(row.string("date"))
+        val prefix = number?.let { "$it. " }.orEmpty()
         val operation =
             when (row.string("kind")) {
                 "purchase" -> {
-                    val shares =
-                        row.rows("shares").joinToString(", ") {
-                            text(
-                                "share",
-                                "name" to people.label(it.requiredNumber("person")),
-                                "amount" to money(it.requiredNumber("kopecks")),
-                            )
-                        }
-                    text(
-                        if (compact) "purchase_compact" else "purchase",
-                        "date" to day,
-                        "description" to row.string("description").orEmpty(),
-                        "total" to money(row.requiredNumber("total")),
-                        "payer" to people.label(row.requiredNumber("payer")),
-                        "shares" to shares,
-                    )
+                    val title =
+                        html(
+                            if (draft) "purchase_draft" else "purchase",
+                            "description" to (prefix + row.string("description").orEmpty()),
+                            "total" to money(row.requiredNumber("total")),
+                        )
+                    val payer = html("payer", "name" to people.label(row.requiredNumber("payer")))
+                    val split = distribution(row, people, draft)
+                    listOfNotNull(title, if (draft) "\n$payer" else "<i>$payer</i>", split).joinToString("\n")
                 }
                 else ->
-                    text(
+                    html(
                         "repayment",
-                        "date" to day,
+                        "prefix" to prefix,
                         "from" to people.label(row.requiredNumber("from")),
                         "to" to people.label(row.requiredNumber("to")),
                         "amount" to money(row.requiredNumber("kopecks")),
                     )
             }
-        return if (row.boolean("voided")) text("voided", "entry" to operation) else operation
+        val dated =
+            if (showDate) "<i>" + escapeExpenseHtml(expenseDate(row.string("date"))) + "</i>\n" + operation else operation
+        return if (row.boolean("voided")) "<s>$dated</s>\n<i>" + text("voided") + "</i>" else dated
+    }
+
+    fun distribution(
+        row: JsonObject,
+        people: ExpensePeople,
+        draft: Boolean,
+    ): String? {
+        val shares = row.shareAmounts()
+        if (shares.isEmpty()) return null
+        val all = shares.keys == people.active().toSet()
+        val equal = shares.values.distinct().singleOrNull()
+        val defaultRounded = shares.values.max() - shares.values.min() <= 1
+        val names = shares.keys.joinToString(", ", transform = people::label)
+        return when {
+            draft && all && defaultRounded -> null
+            draft && defaultRounded -> html("draft_beneficiaries", "names" to names)
+            equal != null -> html("equal_shares", "names" to if (all) text("report_all") else names, "amount" to money(equal))
+            else ->
+                shares.entries.joinToString("\n") { (person, amount) ->
+                    html("share", "name" to people.label(person), "amount" to money(amount))
+                }
+        }
     }
 }
 
 private val displayFormat = DateTimeFormatter.ofPattern("dd.MM.yyyy")
+private val expenseDateFormat = DateTimeFormatter.ofPattern("d MMMM uuuu", Locale.forLanguageTag("ru-RU"))
 
 internal fun displayDate(value: String?): String = value?.substringBefore('T')?.let { LocalDate.parse(it).format(displayFormat) }.orEmpty()
 
-internal fun money(kopecks: Long): String {
+internal fun expenseDate(value: String?): String = value?.let { LocalDate.parse(it).format(expenseDateFormat) }.orEmpty()
+
+internal fun JsonObject.shareAmounts(): Map<Long, Long> =
+    rows("shares").associate { it.requiredNumber("person") to it.requiredNumber("kopecks") }
+
+internal fun money(kopecks: Long): String = money(kopecks.toBigInteger())
+
+internal fun money(kopecks: BigInteger): String {
+    val amount = BigDecimal(kopecks, 2)
     val format = NumberFormat.getNumberInstance(Locale.forLanguageTag("ru-RU"))
     format.maximumFractionDigits = 2
-    format.minimumFractionDigits = if (kopecks % KOPECKS_PER_RUBLE == 0L) 0 else 2
-    return format.format(BigDecimal.valueOf(kopecks, 2)) + " ₽"
+    format.minimumFractionDigits = if (amount.stripTrailingZeros().scale() <= 0) 0 else 2
+    return format.format(amount).replace('-', '−') + " ₽"
 }
+
+internal fun signedMoney(kopecks: Long): String = (if (kopecks > 0) "+" else "") + money(kopecks)
 
 internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)?.contentOrNull
 
@@ -200,5 +267,3 @@ internal fun JsonObject.with(
     key: String,
     value: String?,
 ) = JsonObject(this + (key to (value?.let(::JsonPrimitive) ?: JsonNull)))
-
-private const val KOPECKS_PER_RUBLE = 100

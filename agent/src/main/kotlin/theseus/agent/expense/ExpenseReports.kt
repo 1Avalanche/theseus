@@ -1,112 +1,150 @@
 package theseus.agent.expense
 
 import kotlinx.serialization.json.JsonObject
-import theseus.agent.core.CoreUser
 import theseus.agent.system.BotReply
-import java.time.Clock
 
-/** Отчёты строятся по одному снимку. Возвраты влияют на долги, но не на потраченное. */
+/** Отчёты строятся по одному снимку. Возвраты влияют на остаток долга и учитываются отдельно от покупок. */
 internal class ExpenseReports(
     private val cards: ExpenseCards,
     private val render: ExpenseRender,
-    private val clock: Clock,
 ) {
-    suspend fun participants(
-        user: CoreUser,
-        event: String,
+    fun participants(
         snapshot: JsonObject,
+        person: Long? = null,
     ): BotReply {
+        val entries = purchases(snapshot).filter { person == null || it.number("payer") == person || person in it.shareAmounts() }
+        val balances = snapshot.rows("balances").associateBy { it.requiredNumber("person") }
         val people = ExpensePeople(snapshot)
-        val account = snapshot.obj("account").requiredNumber("id")
-        val buttons =
-            snapshot.rows("people").map { row ->
-                val id = row.requiredNumber("id")
-                val body = JsonObject(request("report", account) + ("person" to row.getValue("id")))
-                cards.button(user, "$event:person:$id", people.label(id), "person", body, clock.instant())
-            }
-        // У сообщения с inline-клавиатурой Telegram должен быть непустой текст.
-        val text = if (buttons.isEmpty()) render.text("report_empty") else "\u2063"
-        return cards.linked(BotReply(text, buttons.chunked(2)), ExpenseLink(account, view = "person"))
+        val sections =
+            snapshot
+                .rows("people")
+                .filter { person == null || it.number("id") == person }
+                .flatMap { row -> participant(row, balances[row.requiredNumber("id")], people, entries) }
+        val blocks =
+            listOf(
+                render.heading(snapshot, "button.person"),
+                render.html("report_total", "total" to money(snapshot.requiredNumber("total"))),
+            ).map(::ExpenseBlock) + sections.ifEmpty { listOf(ExpenseBlock(render.text("report_empty"))) }
+        return reply(snapshot, blocks, entries)
     }
 
     fun report(
         snapshot: JsonObject,
         person: Long? = null,
     ): BotReply {
-        val account = snapshot.obj("account")
+        if (person != null) return participants(snapshot, person)
+        val entries = purchases(snapshot)
         val people = ExpensePeople(snapshot)
-        val entries =
-            snapshot
-                .rows("purchases")
-                .filter { !it.boolean("voided") && (person == null || it.number("payer") == person) }
-                .sortedWith(compareBy({ it.string("date") }, { it.number("id") }))
-        val title =
-            render.text(
-                "report_title",
-                "name" to account.string("name").orEmpty(),
-                "total" to money(snapshot.requiredNumber("total")),
-            )
-        val lines = if (person == null) byDate(entries, people) else byPerson(entries, people, person)
-        val links =
-            entries.map { row ->
-                EntryLink("purchase", row.requiredNumber("id"), row.string("description")?.takeIf { person != null })
+        val sections =
+            entries.withIndex().groupBy { it.value.string("date") }.flatMap { (date, purchases) ->
+                val heading =
+                    render.html(
+                        "report_day",
+                        "date" to expenseDate(date),
+                        "total" to money(purchases.sumOf { it.value.requiredNumber("total") }),
+                    )
+                val operations =
+                    purchases.map { (index, row) ->
+                        val payment =
+                            render.html(
+                                "report_payment",
+                                "number" to (index + 1).toString(),
+                                "description" to row.string("description").orEmpty(),
+                                "total" to money(row.requiredNumber("total")),
+                                "payer" to people.label(row.requiredNumber("payer")),
+                            )
+                        val detail = listOfNotNull(payment, render.distribution(row, people, draft = true)).joinToString("\n")
+                        ExpenseBlock(detail, setOf(index + 1))
+                    }
+                expenseBlockPages(operations, separator = "\n\n", limit = REPORT_SECTION_LIMIT)
+                    .mapIndexed { index, page ->
+                        val title = if (index == 0) heading else render.html("journal_day", "date" to expenseDate(date))
+                        page.copy(html = "$title\n\n${page.html}")
+                    }
             }
-        val link = ExpenseLink(account.requiredNumber("id"), links, view = "report")
-        return cards.linkedJournal(listOf(title) + lines.ifEmpty { listOf(render.text("no_purchases")) }, emptyList(), link)
+        val blocks =
+            listOf(
+                render.heading(snapshot, "button.date"),
+                render.html("report_total", "total" to money(snapshot.requiredNumber("total"))),
+            ).map(::ExpenseBlock) + sections.ifEmpty { listOf(ExpenseBlock(render.text("no_purchases"))) }
+        return reply(snapshot, blocks, entries)
     }
 
-    private fun byPerson(
-        entries: List<JsonObject>,
-        people: ExpensePeople,
-        person: Long,
-    ): List<String> {
-        val name = people.label(person).ifBlank { clarify("stale") }
-        val total = entries.sumOf { it.requiredNumber("total") }
-        val header = render.text("report_paid", "person" to name, "total" to money(total))
-        return listOf(header) +
-            entries.mapIndexed { index, row ->
-                render.text(
-                    "report_entry",
-                    "number" to (index + 1).toString(),
-                    "date" to displayDate(row.string("date")),
-                    "total" to money(row.requiredNumber("total")),
-                    "description" to row.string("description").orEmpty(),
-                    "shares" to beneficiaries(row, people),
-                )
-            }
-    }
-
-    private fun byDate(
-        entries: List<JsonObject>,
-        people: ExpensePeople,
-    ): List<String> =
-        buildList {
-            entries.groupBy { it.string("date") }.forEach { (date, purchases) ->
-                if (isNotEmpty()) add("")
-                add(displayDate(date))
-                for (row in purchases) {
-                    val payment =
-                        render.text(
-                            "report_payment",
-                            "person" to people.label(row.requiredNumber("payer")),
-                            "total" to money(row.requiredNumber("total")),
-                            "description" to row.string("description").orEmpty(),
-                            "shares" to beneficiaries(row, people),
-                        )
-                    add("    $payment")
-                }
-            }
-        }
-
-    private fun beneficiaries(
+    private fun participant(
         row: JsonObject,
+        balance: JsonObject?,
         people: ExpensePeople,
-    ): String {
-        val ids = row.rows("shares").map { it.requiredNumber("person") }
-        return if (ids.toSet() == people.active().toSet()) {
-            render.text("report_all")
-        } else {
-            ids.joinToString(", ", transform = people::label)
-        }
+        entries: List<JsonObject>,
+    ): List<ExpenseBlock> {
+        val id = row.requiredNumber("id")
+        val header =
+            render.html("report_person", "name" to people.label(id), "balance" to signedMoney(balance?.number("balance") ?: 0))
+        val amounts =
+            render.html(
+                "report_person_amounts",
+                "paid" to money(balance?.number("paid") ?: 0),
+                "share" to money(balance?.number("share") ?: 0),
+            )
+        val status = if (row.boolean("active")) "" else "\n" + render.html("report_person_inactive")
+        val summary = "$header$status\n$amounts"
+        val details = entries.mapIndexedNotNull { index, entry -> participantEntry(entry, index + 1, id, people) }
+        val quotes =
+            expenseBlockPages(details, separator = "\n\n", limit = REPORT_SECTION_LIMIT).map { part ->
+                part.copy(html = "<blockquote expandable>${render.html("report_details")}\n${part.html}</blockquote>")
+            }
+        val first = quotes.firstOrNull() ?: return listOf(ExpenseBlock(summary))
+        return listOf(first.copy(html = "$summary\n${first.html}")) + quotes.drop(1)
+    }
+
+    private fun participantEntry(
+        row: JsonObject,
+        number: Int,
+        person: Long,
+        people: ExpensePeople,
+    ): ExpenseBlock? {
+        val paid = row.number("total")?.takeIf { row.number("payer") == person }
+        val share = row.shareAmounts()[person]
+        if (paid == null && share == null) return null
+        val details =
+            listOfNotNull(
+                expenseDate(row.string("date")),
+                paid?.let { render.text("report_detail_paid", "amount" to money(it)) },
+                share?.let { render.text("report_detail_share", "amount" to money(it)) },
+            )
+        val entry =
+            render.html(
+                "report_person_entry",
+                "number" to number.toString(),
+                "description" to row.string("description").orEmpty(),
+                "details" to details.joinToString(" · "),
+            )
+        val distribution = paid?.let { render.distribution(row, people, draft = true) }
+        return ExpenseBlock(listOfNotNull(entry, distribution).joinToString("\n"), setOf(number))
+    }
+
+    private fun reply(
+        snapshot: JsonObject,
+        blocks: List<ExpenseBlock>,
+        entries: List<JsonObject>,
+    ): BotReply {
+        val account = snapshot.obj("account").requiredNumber("id")
+        val note = if (entries.isEmpty()) emptyList() else listOf(ExpenseBlock(render.html("journal_reply")))
+        val parts =
+            expenseBlockPages(blocks.take(2) + note + blocks.drop(2)).map { page ->
+                val links =
+                    page.numbers.sorted().map { number ->
+                        val row = entries[number - 1]
+                        EntryLink("purchase", row.requiredNumber("id"), row.string("description"), number)
+                    }
+                cards.formattedPart(page.html, emptyList(), ExpenseLink(account, links, view = "report"))
+            }
+        return BotReply(parts.joinToString("\n") { it.reply.text }, parts = parts)
+    }
+
+    private fun purchases(snapshot: JsonObject): List<JsonObject> =
+        snapshot.rows("purchases").filterNot { it.boolean("voided") }.sortedWith(compareBy({ it.string("date") }, { it.number("id") }))
+
+    private companion object {
+        const val REPORT_SECTION_LIMIT = 3000
     }
 }

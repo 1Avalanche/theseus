@@ -684,6 +684,14 @@ class ExpenseRepositoryIntegrationTest {
                     .getValue("total")
                     .jsonPrimitive.content,
             )
+            expenses.addRepayment(
+                owner.id,
+                ExpenseRevision(id, 3),
+                NewExpenseRepayment(date, members[0].id, members[2].id, 100),
+            )
+            val totals = call(owner.id, """{"action":"snapshot","account":$id}""").second
+            assertEquals("0", totals.getValue("count").jsonPrimitive.content)
+            assertEquals("1", totals.getValue("operation_count").jsonPrimitive.content)
             users.saveUser(owner.copy(status = UserStatus.REVOKED), now)
             assertEquals(403, call(owner.id, body, key).first)
         }

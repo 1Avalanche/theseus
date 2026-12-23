@@ -15,12 +15,12 @@ import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.replyParts
-import theseus.agent.telegram.telegramChunks
 import java.time.Instant
 import java.util.UUID
 
 private const val OLD_LINK_PREFIX = "expense:"
 private const val LINK_PREFIX = "expense-v2:"
+private const val NUMBERED_LINK_PREFIX = "expense-v3:"
 private const val LOCAL_METHOD = "EXPENSE_LOCAL"
 private const val STORED = 200
 private const val SUBMITTED = 202
@@ -146,21 +146,26 @@ internal class ExpenseCards(
     fun linked(
         reply: BotReply,
         link: ExpenseLink,
-    ): BotReply = reply.copy(parts = listOf(ReplyPart(reply, LINK_PREFIX + Json.encodeToString(link))))
+    ): BotReply = reply.copy(parts = listOf(ReplyPart(reply, link.reference())))
 
-    fun linkedJournal(
-        lines: List<String>,
+    fun formatted(
+        blocks: List<String>,
         buttons: List<List<Button>>,
         link: ExpenseLink,
     ): BotReply {
-        val grouped = wholeEntries(lines)
-        val reference = LINK_PREFIX + Json.encodeToString(link)
+        val pages = expensePages(blocks)
         val parts =
-            grouped.mapIndexed { index, text ->
-                ReplyPart(BotReply(text, if (index == grouped.lastIndex) buttons else emptyList()), reference)
+            pages.mapIndexed { index, html ->
+                formattedPart(html, if (index == pages.lastIndex) buttons else emptyList(), link)
             }
-        return BotReply(grouped.joinToString("\n"), buttons, parts = parts)
+        return BotReply(parts.joinToString("\n") { it.reply.text }, buttons, parts = parts)
     }
+
+    fun formattedPart(
+        html: String,
+        buttons: List<List<Button>>,
+        link: ExpenseLink,
+    ): ReplyPart = ReplyPart(BotReply(plainExpenseHtml(html), buttons), link.reference(), html)
 
     suspend fun sent(
         userId: Long,
@@ -171,8 +176,13 @@ internal class ExpenseCards(
     ) {
         val payload = key?.let(::expenseLinkPayload) ?: return
         val decoded = Json.parseToJsonElement(payload) as JsonObject
-        val link = if (key.startsWith(LINK_PREFIX)) decoded.with("_event", event) else decoded
-        val path = if (key.startsWith(LINK_PREFIX)) "/expense/link/v2" else "/expense/link"
+        val link = if (key.startsWith(OLD_LINK_PREFIX)) decoded else decoded.with("_event", event)
+        val path =
+            when {
+                key.startsWith(NUMBERED_LINK_PREFIX) -> "/expense/link/v3"
+                key.startsWith(LINK_PREFIX) -> "/expense/link/v2"
+                else -> "/expense/link"
+            }
         store.beginOperation(
             Outgoing(UUID.randomUUID(), "expense-message:$chatId:$message:link", LOCAL_METHOD, path, link, userId),
             RestReply(STORED, JsonObject(emptyMap())),
@@ -186,7 +196,7 @@ internal class ExpenseCards(
         store
             .eventOperations("expense-message:${user.chatId}:$message")
             .singleOrNull {
-                it.first.userId == user.id && it.first.path in setOf("/expense/link", "/expense/link/v2")
+                it.first.userId == user.id && it.first.path in setOf("/expense/link", "/expense/link/v2", "/expense/link/v3")
             }?.first
             ?.body
             ?.let { payload ->
@@ -243,10 +253,16 @@ private suspend fun AgentStore.deliveredExpenseEvent(
 
 internal fun expenseLinkPayload(key: String): String? =
     when {
+        key.startsWith(NUMBERED_LINK_PREFIX) -> key.removePrefix(NUMBERED_LINK_PREFIX)
         key.startsWith(LINK_PREFIX) -> key.removePrefix(LINK_PREFIX)
         key.startsWith(OLD_LINK_PREFIX) -> key.removePrefix(OLD_LINK_PREFIX)
         else -> null
     }
+
+private fun ExpenseLink.reference(): String {
+    val prefix = if (entries.any { it.number != null }) NUMBERED_LINK_PREFIX else LINK_PREFIX
+    return prefix + Json.encodeToString(this)
+}
 
 /** Связь строится только по квитанции подтверждённой операции. */
 internal fun JsonObject.appliedEntries(result: JsonObject): List<EntryLink> {
@@ -260,20 +276,3 @@ internal fun JsonObject.appliedEntries(result: JsonObject): List<EntryLink> {
         else -> emptyList()
     }
 }
-
-internal fun wholeEntries(
-    lines: List<String>,
-    limit: Int = 4000,
-): List<String> =
-    buildList {
-        val current = StringBuilder()
-        for (line in lines.flatMap { telegramChunks(it, limit).ifEmpty { listOf("") } }) {
-            if (current.isNotEmpty() && current.length + line.length + 1 > limit) {
-                add(current.toString())
-                current.clear()
-            }
-            if (current.isNotEmpty()) current.append('\n')
-            current.append(line)
-        }
-        if (current.isNotEmpty()) add(current.toString())
-    }

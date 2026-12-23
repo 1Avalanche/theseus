@@ -172,7 +172,7 @@ class ExpenseFlowTest {
                 val flow = flow(core, InMemoryAgentStore())
                 val named = if (archived) ExpenseLink(8) else null
                 val card = flow.intent(user, "delete", raw, named, now, allowDelete = true)
-                assertTrue(card.text.contains("Записей в журнале: 1"))
+                assertTrue(card.text.contains("записей в журнале: 1"))
                 assertTrue(card.text.contains("Непогашенных долгов нет"))
                 assertTrue(core.commits.isEmpty())
                 val button = card.buttons.single().first()
@@ -220,7 +220,7 @@ class ExpenseFlowTest {
 
     @Test
     fun `journal chunks respect the boundaries of individual entries`() {
-        assertEquals(listOf("Дача\n1. Пляж", "2. Бензин"), wholeEntries(listOf("Дача", "1. Пляж", "2. Бензин"), 15))
+        assertEquals(listOf("<b>Дача</b>\n1. Пляж", "2. Бензин"), expensePages(listOf("<b>Дача</b>", "1. Пляж", "2. Бензин"), "\n", 15))
     }
 
     @Test
@@ -404,12 +404,15 @@ class ExpenseFlowTest {
         }
 
     @Test
-    fun `default split card is compact while the journal keeps shares`() =
+    fun `purchase confirmation hides default shares and shows a nondefault date`() =
         runTest {
             val core = FixtureCore(fullSplit = true)
             val raw = """{"action":"purchase","purchases":[{"description":"Пляж","amount":"1000","payer":"Саша"}]}"""
             val reply = flow(core, InMemoryAgentStore()).intent(user, "message", raw, null, now)
-            assertEquals("Счёт: Дача\n12.07.2026 · Пляж · 1 000 ₽\nОплата: Саша", reply.text)
+            assertEquals("Дача / Новая операция\n\nПляж — 1 000 ₽\n\nОплата: Саша", reply.text)
+            val earlier = raw.replace("\"amount\":", "\"date\":\"2026-07-11\",\"amount\":")
+            val backdated = flow(core, InMemoryAgentStore()).intent(user, "backdated", earlier, null, now)
+            assertTrue(backdated.text.contains("11 июля 2026"), backdated.text)
         }
 
     @Test
@@ -434,10 +437,10 @@ class ExpenseFlowTest {
     fun `empty summary has no settlement message but an actual settled account does`() {
         val render = ExpenseRender(Texts.load("expense/texts.properties"))
         val empty = JsonObject(snapshot + mapOf("count" to JsonPrimitive(0), "total" to JsonPrimitive(0)))
-        assertTrue(render.summary(empty, "brief").endsWith("Покупок пока нет."))
-        assertTrue(render.summary(snapshot, "final").endsWith("Все рассчитались."))
+        assertEquals("Покупок пока нет.", render.summary(empty, "brief").last())
+        assertEquals("Все рассчитались.", render.summary(snapshot, "final").last())
         val withRepayments = JsonObject(empty + ("balances" to Json.parseToJsonElement("""[{"sent":100}]""")))
-        assertTrue(render.summary(withRepayments, "final").endsWith("Все рассчитались."))
+        assertEquals("Все рассчитались.", render.summary(withRepayments, "final").last())
     }
 
     @Test
@@ -489,7 +492,7 @@ class ExpenseFlowTest {
                     handler(llm, flow(core, InMemoryAgentStore()))
                         .handleReply(user.chatId, "добавь в Дачу: аня - 3000 еда", "message"),
                 )
-            assertTrue(reply.text.startsWith("Счёт: Дача"))
+            assertTrue(reply.text.startsWith("Дача / Новая операция"))
             assertFalse(core.requests.any { it.string("action") == "archive_list" })
             assertEquals(8L, core.requests.single { it.boolean("preview") }.number("account"))
         }
@@ -505,7 +508,7 @@ class ExpenseFlowTest {
             flow.sent(user.id, user.chatId, 501, choice.parts.single().operationKey)
             val llm = FakeLlm()
             val reply = requireNotNull(handler(llm, flow).handleReply(user.chatId, "к первому, активному", "reply", 501))
-            assertTrue(reply.text.startsWith("Счёт: Дача"))
+            assertTrue(reply.text.startsWith("Дача / Новая операция"))
             assertEquals(8L, core.requests.single { it.boolean("preview") }.number("account"))
             assertTrue(llm.requests.isEmpty())
             assertTrue(core.commits.isEmpty())
@@ -598,7 +601,7 @@ class ExpenseFlowTest {
         }
 
     @Test
-    fun `participant button shows names and journal links are owner scoped`() =
+    fun `participant button shows balances and journal links are owner scoped`() =
         runTest {
             val store = InMemoryAgentStore()
             val core = FixtureCore()
@@ -617,7 +620,7 @@ class ExpenseFlowTest {
                     ),
                     user,
                 )
-            assertEquals(listOf("Маша", "Аня", "Саша"), clicked.buttons.flatten().map { it.text })
+            assertTrue(listOf("Маша", "Аня", "Саша").all { clicked.text.contains("$it · 0 ₽") })
             assertTrue(brief.buttons.flatten().none { it.text in setOf("Кратко", "По категориям") })
             val journal = flow.intent(user, "journal", """{"action":"journal"}""", null, now)
             val key = journal.parts.single().operationKey
@@ -679,7 +682,12 @@ class ExpenseFlowTest {
                     snapshot.getValue("categories")
                 }
             val state = JsonObject(snapshot + mapOf("account" to account, "categories" to categories))
-            val third = if (fullSplit) """,{"person":12,"kopecks":0}""" else ""
+            val shares =
+                if (fullSplit) {
+                    """[{"person":10,"kopecks":33334},{"person":11,"kopecks":33333},{"person":12,"kopecks":33333}]"""
+                } else {
+                    """[{"person":10,"kopecks":50000},{"person":11,"kopecks":50000}]"""
+                }
             val response =
                 when {
                     request.string("action") == "delete_accounts" && request.boolean("preview") ->
@@ -704,11 +712,13 @@ class ExpenseFlowTest {
                         } else {
                             json("""{"accounts":[{"id":8,"name":"Дача"}]}""")
                         }
-                    request.boolean("preview") ->
+                    request.boolean("preview") -> {
+                        val date = request.rows("purchases").firstOrNull()?.string("date") ?: "2026-07-12"
                         json(
-                            """{"snapshot":$state,"after":[{"kind":"purchase","date":"2026-07-12","description":"Пляж",
-                       "payer":12,"total":100000,"shares":[{"person":10,"kopecks":50000},{"person":11,"kopecks":50000}$third]}]}""",
+                            """{"snapshot":$state,"after":[{"kind":"purchase","date":"$date","description":"Пляж",
+                       "payer":12,"total":100000,"shares":$shares}]}""",
                         )
+                    }
                     else -> state
                 }
             if (operationId != null) commits += operationId
