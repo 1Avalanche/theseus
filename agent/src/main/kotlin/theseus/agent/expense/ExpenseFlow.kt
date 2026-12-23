@@ -29,7 +29,7 @@ class ExpenseFlow(
     private val clock: Clock,
     texts: Texts = Texts.load("expense/texts.properties"),
 ) {
-    private val render = ExpenseRender(texts)
+    private val render = ExpenseRender(texts, clock)
     private val cards = ExpenseCards(store, render)
     private val confirmations = ExpenseConfirmations(cards, render, clock, ::read)
     private val reports = ExpenseReports(cards, render)
@@ -264,10 +264,27 @@ class ExpenseFlow(
             }
             link.expected == "account_name" && simpleName.matches(answer) ->
                 intent(user, event, Json.encodeToString(draft.copy(name = answer)), link, source)
-            link.expected == "purchase_payer" && link.account != null -> resolvePayer(user, event, draft, link, source, answer)
-            link.expected == "owner" && link.account != null -> resolveOwner(user, event, draft, link, source, answer)
+            link.expected == "purchase_description" -> resolveDescription(user, event, draft, link, source, answer)
+            link.expected == "purchase_payer" -> resolvePayer(user, event, draft, link, source, answer)
+            link.expected == "owner" -> resolveOwner(user, event, draft, link, source, answer)
             else -> null
         }
+    }
+
+    private suspend fun resolveDescription(
+        user: CoreUser,
+        event: String,
+        draft: ExpenseIntent,
+        link: ExpenseLink,
+        source: Instant,
+        answer: String,
+    ): BotReply? {
+        if (draft.action != "purchase" || link.account == null || requestsChange(answer)) return null
+        val description = descriptionAnswer.matchEntire(answer)?.groupValues?.get(1) ?: return null
+        val index = draft.purchases.indexOfFirst { it.description.isNullOrBlank() }
+        if (index < 0) return null
+        val purchases = draft.purchases.mapIndexed { i, item -> if (i == index) item.copy(description = description) else item }
+        return intent(user, event, Json.encodeToString(draft.copy(purchases = purchases)), link, source)
     }
 
     private suspend fun continueParticipantPolicy(
@@ -291,10 +308,11 @@ class ExpenseFlow(
         source: Instant,
         answer: String,
     ): BotReply? {
+        val account = link.account ?: return null
         val index = draft.purchases.indexOfFirst { it.payer.isNullOrBlank() }
         if (draft.action != "purchase" || index < 0) return null
         return guarded {
-            val people = ExpensePeople(snapshot(user, requireNotNull(link.account)))
+            val people = ExpensePeople(snapshot(user, account))
             val id = runCatching { people.id(answer) }.getOrNull()?.takeIf { it in people.active() } ?: return null
             val purchases = draft.purchases.mapIndexed { i, item -> if (i == index) item.copy(payer = people.label(id)) else item }
             intent(user, event, Json.encodeToString(draft.copy(purchases = purchases)), link, source)
@@ -309,9 +327,10 @@ class ExpenseFlow(
         source: Instant,
         answer: String,
     ): BotReply? {
+        val account = link.account ?: return null
         if (draft.action !in setOf("purchase", "repayment")) return null
         return guarded {
-            val state = snapshot(user, requireNotNull(link.account))
+            val state = snapshot(user, account)
             val people = ExpensePeople(state)
             val id =
                 try {
@@ -992,22 +1011,17 @@ class ExpenseFlow(
             "final" -> return cards.formatted(render.summary(snapshot, view), emptyList(), ExpenseLink(id, view = "summary"))
         }
         val views =
-            listOf(listOf("person", "date"), listOf("final")).map { row ->
-                row.map {
-                    button(user, "$key:view:$it", it, "view", request("snapshot", id).with("view", it))
-                }
+            listOf("person", "date", "final").map {
+                button(user, "$key:view:$it", it, "view", request("snapshot", id).with("view", it))
             }
-        val archived = account.string("archived_at") != null
-        val action = if (archived) "reopen" else "archive"
-        val list =
-            listOf(
-                button(user, "$key:journal", "journal", "journal", request("journal", id)),
-                button(user, "$key:$action", action, "preview", request(action, id, account.requiredNumber("version"))),
-            )
-        val content = listOfNotNull(prefix?.let(::escapeExpenseHtml)) + render.summary(snapshot, view)
+        val action = if (account.string("archived_at") == null) "archive" else "reopen"
+        val journal = button(user, "$key:journal", "journal", "journal", request("journal", id))
+        val status = button(user, "$key:$action", action, "preview", request(action, id, account.requiredNumber("version")))
         val delete =
             button(user, "$key:delete", "delete_account", "preview", request("delete_account", id, account.requiredNumber("version")))
-        return cards.formatted(content, views + listOf(list) + listOf(listOf(delete)), ExpenseLink(id, view = "summary"))
+        val content = listOfNotNull(prefix?.let(::escapeExpenseHtml)) + render.summary(snapshot, view)
+        val rows = (views + listOf(journal, status, delete)).map(::listOf)
+        return cards.formatted(content, rows, ExpenseLink(id, view = "summary"))
     }
 
     private suspend fun reportPage(
@@ -1055,7 +1069,7 @@ class ExpenseFlow(
         val entries = page.rows("entries")
         val lines =
             entries.withIndex().groupBy { it.value.string("date") }.flatMap { (date, group) ->
-                val day = render.html("journal_day", "date" to expenseDate(date))
+                val day = render.html("journal_day", "date" to render.date(date, account))
                 group.map { (index, entry) ->
                     val content = render.entry(page, entry, number = index + 1)
                     if (index == group.first().index) "$day\n\n$content" else content
@@ -1144,6 +1158,7 @@ class ExpenseFlow(
         const val MAX_CHOICES = 8
         const val MAX_ACTIVE_ACCOUNTS = 3
         val simpleName = Regex("""[\p{L}][\p{L}0-9_-]*""")
+        val descriptionAnswer = Regex("""(?iu)за[\p{Zs}\t]+([\p{L}\p{M}]+(?:[-–—\p{Zs}\t]+[\p{L}\p{M}]+)*)""")
         val expenseWords =
             Regex(
                 "(?iuU)\\b(сч[её]т(?:а|у|ом|е|ов|ам|ами|ах|ы)?|общак[а-я]*|складчин[а-я]*|трат[а-я]*|потрат[а-я]*|" +

@@ -26,6 +26,7 @@ import java.sql.Connection
 import java.sql.ResultSet
 import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
@@ -128,15 +129,17 @@ class ExposedExpenseRepository(
         revision: ExpenseRevision,
         names: List<String>,
         ownerPosition: Int?,
-        includePreviousExpenses: Boolean,
+        includePreviousExpenses: Boolean?,
     ): List<ExpenseParticipant> =
         withAccount(ownerId, revision) { account ->
             validate(names.isNotEmpty() && names.none { it.isBlank() })
             validate(ownerPosition == null || (ownerPosition in names.indices && account.ownerParticipantId == null))
-            val before = if (includePreviousExpenses) ledger(account) else null
+            val before = if (includePreviousExpenses == true) ledger(account) else null
             val nextPosition = (participants(account.id).lastOrNull()?.position ?: -1) + 1
             ensureRoom(names.size <= MAX_EXPENSE_PARTICIPANTS - nextPosition, MAX_EXPENSE_PARTICIPANTS)
-            val added = names.mapIndexed { index, name -> insertParticipant(account.id, name, nextPosition + index) }
+            val addedAt = clock.instant()
+            val since = if (includePreviousExpenses == false) LocalDate.ofInstant(addedAt, account.zone) else null
+            val added = names.mapIndexed { index, name -> insertParticipant(account.id, name, nextPosition + index, since) }
             before
                 ?.includeParticipantsInHistory(added)
                 ?.purchases
@@ -150,7 +153,7 @@ class ExposedExpenseRepository(
                     account.id,
                 )
             }
-            saveMembersChanged(account)
+            saveMembersChanged(account, addedAt)
             added
         }
 
@@ -488,10 +491,13 @@ class ExposedExpenseRepository(
         )
     }
 
-    private fun ExpenseRows.saveMembersChanged(account: ExpenseAccount) {
+    private fun ExpenseRows.saveMembersChanged(
+        account: ExpenseAccount,
+        changedAt: Instant = clock.instant(),
+    ) {
         update(
             "update expense_accounts set members_changed_at=?,version=? where user_id=? and id=?",
-            clock.instant().truncatedTo(ChronoUnit.MICROS).toUtc(),
+            changedAt.truncatedTo(ChronoUnit.MICROS).toUtc(),
             Math.incrementExact(account.version),
             account.ownerId,
             account.id,
@@ -502,13 +508,17 @@ class ExposedExpenseRepository(
         accountId: Long,
         name: String,
         position: Int,
+        newExpensesSince: LocalDate? = null,
     ): ExpenseParticipant =
         query(
-            "insert into expense_participants(user_id,account_id,name,position) values (?,?,?,?) returning id,name",
+            """insert into expense_participants(user_id,account_id,name,position,new_expenses_since)
+               values (?,?,?,?,?) returning *""",
             accountId,
             name.trim(),
             position,
-        ) { ExpenseParticipant(getLong("id"), getString("name"), position) }.single()
+            newExpensesSince,
+            read = ResultSet::expenseParticipant,
+        ).single()
 
     private fun ExpenseRows.insertPurchase(
         account: ExpenseAccount,

@@ -42,6 +42,25 @@ class ExpenseTurnDraftTest {
     }
 
     @Test
+    fun `a payment without a subject stays incomplete even if the model adds a description`() {
+        val tool =
+            ToolCall(
+                "1",
+                EXPENSE_TOOL,
+                """{"action":"purchase","purchases":[{"amount":"3000","description":"покупка","payer":"Саша"}],"account":"Сочи"}""",
+            )
+        for (text in listOf("Сочи - Саша оплатил 3000", "Саша оплатил 3 000 ₽.")) {
+            val draft = requireNotNull(tool.withExpenseTurnFacts(text, null, emptyList()).expenseIntent()).purchases.single()
+            assertNull(draft.description)
+            assertEquals("3000", draft.amount)
+            assertEquals("Саша", draft.payer)
+        }
+
+        val explicit = requireNotNull(tool.withExpenseTurnFacts("Сочи - Саша оплатил 3000 за покупку", null, emptyList()).expenseIntent())
+        assertEquals("покупка", explicit.purchases.single().description)
+    }
+
+    @Test
     fun `full list without restrictions is equivalent to default split`() {
         val account = Json.parseToJsonElement("""{"name":"Дача","people":["Олег","Катя"],"owner":"Олег"}""").jsonObject
         val tool =

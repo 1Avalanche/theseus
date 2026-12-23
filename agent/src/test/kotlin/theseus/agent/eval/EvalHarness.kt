@@ -200,7 +200,7 @@ internal class EvalHarness(
         val store = InMemoryAgentStore()
         val expenseReport = reply?.get("source")?.jsonPrimitive?.content == "expense_report"
         if (expenseReport) {
-            val render = ExpenseRender(Texts.load("expense/texts.properties"))
+            val render = ExpenseRender(Texts.load("expense/texts.properties"), clock)
             val cards = ExpenseCards(store, render)
             val report = ExpenseReports(cards, render).report(vacationSnapshot(), 13)
             cards.sent(1, 1, 1, report.parts.single().operationKey, null)

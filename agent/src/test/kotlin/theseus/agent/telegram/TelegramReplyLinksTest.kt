@@ -4,6 +4,7 @@ import dev.inmo.tgbotapi.bot.TelegramBot
 import dev.inmo.tgbotapi.requests.send.SendTextMessage
 import dev.inmo.tgbotapi.types.MessageId
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
@@ -21,6 +22,7 @@ import theseus.agent.system.InMemoryAgentStore
 import theseus.agent.system.Incoming
 import theseus.agent.system.Outgoing
 import theseus.agent.system.ReminderReplyLinks
+import theseus.agent.system.ReplyPart
 import theseus.agent.system.RestReply
 import theseus.agent.system.TopicExpectations
 import theseus.agent.system.finishWithParts
@@ -30,6 +32,18 @@ import java.time.ZoneOffset
 import java.util.UUID
 
 class TelegramReplyLinksTest {
+    @Test fun `telegram sends an empty final line for plain and formatted replies`() =
+        runTest {
+            val bot = mockk<TelegramBot>()
+            coEvery { bot.execute(any<SendTextMessage>()) } returns mockk { every { messageId } returns MessageId(777) }
+            val runner = TelegramBotRunner(bot, mockk(), mockk(), InMemoryAgentStore(), mockk(), 1)
+            runner.send(42, BotReply("Готово\n"), "plain")
+            val formatted = BotReply("Счёт")
+            runner.send(42, formatted.copy(parts = listOf(ReplyPart(formatted, html = "<b>Счёт</b>"))), "formatted")
+            coVerify(exactly = 1) { bot.execute(match<SendTextMessage> { it.text == "Готово\n\u200B" }) }
+            coVerify(exactly = 1) { bot.execute(match<SendTextMessage> { it.text == "<b>Счёт</b>\n\u200B" }) }
+        }
+
     @Test fun `telegram returned message id is persisted for creation receipt`() =
         runTest {
             val now = Instant.parse("2026-11-02T07:15:00Z")

@@ -471,5 +471,23 @@
         }
       }
     ]
+  ],
+  "Сочи: описание покупки": [
+    [
+      {
+        "tool": "expense_intent",
+        "body": {
+          "action": "purchase",
+          "account": "Сочи",
+          "purchases": [
+            {
+              "amount": "3000",
+              "description": "покупка",
+              "payer": "Саша"
+            }
+          ]
+        }
+      }
+    ]
   ]
 }

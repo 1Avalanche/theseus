@@ -412,7 +412,7 @@ class ExpenseFlowTest {
             assertEquals("Дача / Новая операция\n\nПляж — 1 000 ₽\n\nОплата: Саша", reply.text)
             val earlier = raw.replace("\"amount\":", "\"date\":\"2026-07-11\",\"amount\":")
             val backdated = flow(core, InMemoryAgentStore()).intent(user, "backdated", earlier, null, now)
-            assertTrue(backdated.text.contains("11 июля 2026"), backdated.text)
+            assertTrue(backdated.text.contains("11 июля, суббота"), backdated.text)
         }
 
     @Test
@@ -435,7 +435,7 @@ class ExpenseFlowTest {
 
     @Test
     fun `empty summary has no settlement message but an actual settled account does`() {
-        val render = ExpenseRender(Texts.load("expense/texts.properties"))
+        val render = ExpenseRender(Texts.load("expense/texts.properties"), clock)
         val empty = JsonObject(snapshot + mapOf("count" to JsonPrimitive(0), "total" to JsonPrimitive(0)))
         assertEquals("Покупок пока нет.", render.summary(empty, "brief").last())
         assertEquals("Все рассчитались.", render.summary(snapshot, "final").last())

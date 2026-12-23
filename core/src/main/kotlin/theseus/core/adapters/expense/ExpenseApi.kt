@@ -53,7 +53,9 @@ class ExpenseApi(
                     val owner = requireNotNull(call.parameters["owner"]?.toLongOrNull())
                     val raw = Json.parseToJsonElement(call.receiveText()).jsonObject
                     val request = Json.decodeFromJsonElement(ExpenseRequest.serializer(), raw)
-                    require("include_previous_expenses" !in raw || request.action == "add_person")
+                    if ("include_previous_expenses" in raw) {
+                        require(request.action == "add_person" && request.includePreviousExpenses != null)
+                    }
                     if (request.initialPurchases.isNotEmpty()) {
                         require(request.action in setOf("create", "add_person") && request.purchases.isEmpty())
                     }

@@ -51,9 +51,11 @@ internal class ExpenseRows(
         query("select * from expense_accounts where user_id=? and id=?", id, read = ResultSet::expenseAccount).singleOrNull()
 
     fun participants(accountId: Long): List<ExpenseParticipant> =
-        query("select * from expense_participants where user_id=? and account_id=? order by position", accountId) {
-            ExpenseParticipant(getLong("id"), getString("name"), getInt("position"), getBoolean("active"))
-        }
+        query(
+            "select * from expense_participants where user_id=? and account_id=? order by position",
+            accountId,
+            read = ResultSet::expenseParticipant,
+        )
 
     fun ledger(account: ExpenseAccount): ExpenseLedger {
         val shares =
@@ -118,4 +120,13 @@ internal fun ResultSet.expenseAccount(): ExpenseAccount =
         archivedAt = getObject("archived_at", OffsetDateTime::class.java)?.toInstant(),
         version = getLong("version"),
         membersChangedAt = getObject("members_changed_at", OffsetDateTime::class.java)?.toInstant(),
+    )
+
+internal fun ResultSet.expenseParticipant(): ExpenseParticipant =
+    ExpenseParticipant(
+        id = getLong("id"),
+        name = getString("name"),
+        position = getInt("position"),
+        active = getBoolean("active"),
+        newExpensesSince = getObject("new_expenses_since", LocalDate::class.java),
     )

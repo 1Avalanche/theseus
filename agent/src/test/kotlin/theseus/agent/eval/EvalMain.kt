@@ -130,11 +130,13 @@ fun main(args: Array<String>) =
                         "expense-steps"
                     ) {
                         ExpenseStepSelection(args.drop(1), stagedTrips.map { it.string("id") }.toSet(), data.models)
+                    } else if (mode == "expense-trips" && args.getOrNull(1)?.contains('=') == true) {
+                        ExpenseStepSelection(args.drop(1), tripCases.map { it.string("id") }.toSet(), data.models)
                     } else {
                         null
                     }
                 val replay =
-                    args.getOrNull(1)?.takeUnless { mode == "expense-steps" }?.let {
+                    args.getOrNull(1)?.takeUnless { selection != null }?.let {
                         require(mode == "expense-trips" && args.size == 3)
                         TripReplay(results, it, args[2])
                     }

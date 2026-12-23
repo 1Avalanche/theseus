@@ -32,7 +32,7 @@ internal data class ExpenseRequest(
     val name: String? = null,
     val names: List<String> = emptyList(),
     @SerialName("owner_position") val ownerPosition: Int? = null,
-    @SerialName("include_previous_expenses") val includePreviousExpenses: Boolean = false,
+    @SerialName("include_previous_expenses") val includePreviousExpenses: Boolean? = null,
     val purchases: List<PurchaseInput> = emptyList(),
     @SerialName("initial_purchases") val initialPurchases: List<PurchaseInput> = emptyList(),
     val repayment: RepaymentInput? = null,
@@ -109,6 +109,7 @@ internal fun ExpenseParticipant.json() =
         put("name", name)
         put("position", position)
         put("active", active)
+        newExpensesSince?.let { put("new_expenses_since", it.toString()) }
     }
 
 internal fun ExpenseCategory.json() =

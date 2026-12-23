@@ -68,7 +68,13 @@ internal fun ExpenseLedger.checkTripEntries(
     val names = participants.associate { it.id to it.name.replace('ё', 'е') }
     val balances = names.values.associateWith { 0L }.toMutableMap()
     tripCheck(purchases.size == count, "$name · ожидалось $count покупок, получено ${purchases.size}.")
-    for (expected in expectedExpenses(name, step).take(count)) {
+    val expenses =
+        if (trip == "Сочи: описание покупки") {
+            listOf(ExpectedExpense("Саша", 3000, sochiDescriptionPeople))
+        } else {
+            expectedExpenses(name, step)
+        }
+    for (expected in expenses.take(count)) {
         val total = expected.rubles * 100
         val row =
             purchases.singleOrNull { it.totalKopecks == total && !it.voided }
