@@ -3,9 +3,11 @@ package theseus.agent.expense
 import dev.inmo.tgbotapi.bot.TelegramBot
 import dev.inmo.tgbotapi.requests.send.SendTextMessage
 import dev.inmo.tgbotapi.types.MessageId
+import dev.inmo.tgbotapi.types.message.HTMLParseMode
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -156,6 +158,55 @@ class ExpenseCorrectionTest {
         }
 
     @Test
+    fun `reply with the new amount before the old amount edits the quoted purchase`() =
+        runTest {
+            val store = InMemoryAgentStore()
+            val core = FixtureCore(savedPurchaseAmount = 120_000, description = "пляж")
+            val flow = flow(core, store)
+            val raw = """{"action":"purchase","purchases":[{"description":"пляж","payer":"Саша","amount":"1200"}]}"""
+            val card = flow.intent(user, "beach", raw, null, now)
+            deliver(flow, store, "beach", card, 501)
+            val save = card.buttons.flatten().single { it.text == "Сохранить" }
+            val saved = flow.callback(Incoming("save-beach", user.chatId, callback = save.data), user)
+            deliver(flow, store, "save-beach", saved, 502)
+            val llm = FakeLlm()
+            val reminderCore = FakeCore(mapOf(user.chatId to user))
+            val restarted = flow(core, store)
+            val handler = handler(llm, restarted, reminderCore = reminderCore)
+
+            val turns =
+                listOf(
+                    501L to "измени: должно быть 1300, не 1200",
+                    502L to "измени: должно быть 1300, не 1200",
+                    501L to "должно быть 1300, а не 1200",
+                    502L to "измени на 1300",
+                )
+            val buttons =
+                turns.mapIndexed { index, (quote, text) ->
+                    val reply = requireNotNull(handler.handleReply(user.chatId, text, "edit-$index", quote))
+                    assertTrue(reply.text.contains("Сумма: 1 200 ₽ → 1 300 ₽"), reply.text)
+                    reply.buttons.flatten().single { it.text == "Сохранить" }
+                }
+            val stale =
+                requireNotNull(handler.handleReply(user.chatId, "измени: должно быть 1300, не 1100", "stale", 501))
+            assertTrue(stale.text.contains("Сумма уже изменилась"), stale.text)
+            assertTrue(stale.buttons.isEmpty())
+
+            val previews = core.requests.filter { it.string("action") == "edit_purchase" && it.boolean("preview") }
+            assertEquals(List(turns.size) { 71L }, previews.map { it.number("entry") })
+            assertEquals(List(turns.size) { 130_000L }, previews.map { it.rows("purchases").single().number("kopecks") })
+            assertTrue(previews.all { it.rows("purchases").single().string("description") == "пляж" })
+            assertEquals(1, core.commits.size)
+            val receipt = restarted.callback(Incoming("save-edit", user.chatId, callback = buttons.first().data), user)
+            assertEquals("Сохранено", receipt.text)
+            val applied = core.requests.single { it.string("action") == "edit_purchase" && it.string("confirmed_at") != null }
+            assertEquals(71L, applied.number("entry"))
+            assertEquals(130_000L, applied.rows("purchases").single().number("kopecks"))
+            assertTrue(reminderCore.calls.isEmpty())
+            assertTrue(llm.requests.isEmpty())
+        }
+
+    @Test
     fun `incomplete expenses ask about the missing field`() =
         runTest {
             val core = FixtureCore()
@@ -211,9 +262,13 @@ class ExpenseCorrectionTest {
         store.beginEvent(EventSnapshot(Incoming(event, user.chatId), user, null))
         store.finishWithParts(event, reply)
         val bot = mockk<TelegramBot>()
-        coEvery { bot.execute(any<SendTextMessage>()) } returns mockk { every { messageId } returns MessageId(message) }
+        val request = slot<SendTextMessage>()
+        coEvery { bot.execute(capture(request)) } returns mockk { every { messageId } returns MessageId(message) }
         val runner = TelegramBotRunner(bot, mockk(), mockk(), store, mockk(), 1, expenses = flow)
-        runner.send(user.chatId, requireNotNull(store.findEvent(event)?.reply), event)
+        runner.send(user.chatId, requireNotNull(store.findEvent(event)?.reply).copy(parts = emptyList()), event)
+        val html = reply.parts.single().html
+        assertEquals(html ?: reply.text, request.captured.text)
+        assertEquals(html?.let { HTMLParseMode }, request.captured.parseMode)
         store.delivered(event)
     }
 
@@ -241,6 +296,7 @@ class ExpenseCorrectionTest {
 
     private class FixtureCore(
         private val savedPurchaseAmount: Long = 120_550,
+        description: String = "домик",
     ) : SystemCore {
         val requests = mutableListOf<JsonObject>()
         val commits = mutableListOf<UUID>()
@@ -252,7 +308,7 @@ class ExpenseCorrectionTest {
             json("""{"account":$account,"people":$people,"total":$savedPurchaseAmount,"count":1,"balances":[],"transfers":[]}""")
         private val saved =
             json(
-                """{"id":71,"kind":"purchase","date":"2026-07-12","description":"домик","payer":12,"total":$savedPurchaseAmount,
+                """{"id":71,"kind":"purchase","date":"2026-07-12","description":"$description","payer":12,"total":$savedPurchaseAmount,
                     "kopecks":$savedPurchaseAmount,"shares":[{"person":10,"kopecks":0},{"person":11,"kopecks":0}]}""",
             )
 
@@ -278,6 +334,7 @@ class ExpenseCorrectionTest {
                     }
                     request.string("action") == "purchase" && operationId != null ->
                         JsonObject(state + json("""{"applied":[71]}"""))
+                    request.string("action") == "edit_purchase" && operationId != null -> state
                     else -> error("Неожиданный запрос расходов")
                 }
             return RestReply(200, response)

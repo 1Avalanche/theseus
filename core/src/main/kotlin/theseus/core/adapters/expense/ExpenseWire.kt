@@ -159,6 +159,7 @@ internal fun ExpenseLedger.json() =
         put("categories", categories.array { it.json() })
         put("total", summary.purchases.kopecks)
         put("count", summary.purchases.count)
+        put("operation_count", summary.purchases.count + repayments.count { !it.voided })
         put(
             "balances",
             summary.byParticipant.array {

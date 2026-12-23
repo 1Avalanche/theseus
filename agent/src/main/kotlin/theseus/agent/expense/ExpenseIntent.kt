@@ -152,6 +152,11 @@ internal data class ExpenseLink(
     val participantAddition: PendingParticipantAddition? = null,
 ) {
     fun isFresh(now: Instant): Boolean = source?.let { Instant.parse(it).plus(java.time.Duration.ofHours(1)).isAfter(now) } == true
+
+    fun entry(number: Int?): EntryLink? {
+        if (number == null) return entries.singleOrNull()
+        return entries.withIndex().firstOrNull { (index, row) -> (row.number ?: index + 1) == number }?.value
+    }
 }
 
 @Serializable
@@ -204,6 +209,7 @@ internal data class EntryLink(
     val kind: String,
     val id: Long,
     val description: String? = null,
+    val number: Int? = null,
 )
 
 internal class ExpenseClarification(
@@ -232,7 +238,7 @@ internal fun ExpenseLink.context(
                         entries.mapIndexedNotNull { index, entry ->
                             entry.description?.let { description ->
                                 buildJsonObject {
-                                    put("number", index + 1)
+                                    put("number", entry.number ?: index + 1)
                                     put("description", description)
                                 }
                             }
@@ -256,14 +262,16 @@ internal fun ExpenseLink.context(
             }
             draft?.let { put("pending", Json.encodeToJsonElement(ExpenseIntent.serializer(), it)) }
         }
-    val key =
-        when {
-            !quoted -> "context.expense_recent"
-            account != null -> "context.expense_bound_reply"
-            else -> "context.expense_reply"
-        }
-    return texts.get(key, mapOf("view" to data.toString()))
+    return texts.get(contextKey(quoted), mapOf("view" to data.toString()))
 }
+
+private fun ExpenseLink.contextKey(quoted: Boolean): String =
+    when {
+        !quoted -> "context.expense_recent"
+        account != null && entries.size == 1 -> "context.expense_entry_reply"
+        account != null -> "context.expense_bound_reply"
+        else -> "context.expense_reply"
+    }
 
 internal fun String.normalizedExpenseName() = trim().lowercase(Locale.ROOT).replace('ё', 'е')
 

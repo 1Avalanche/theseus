@@ -59,9 +59,16 @@ class DialogRepliesTest {
     }
 
     @Test
-    fun `help describes only available functionality`() {
-        assertEquals(texts.get("reply.capabilities"), replies.commandReply("/help"))
-        assertEquals(texts.get("reply.capabilities"), replies.commandReply("/help@theseus_prod"))
+    fun `capabilities and help show reminders and bills without timezone instructions`() {
+        val result = replies.execute(Json.parseToJsonElement("""{"topic":"capabilities"}""").jsonObject)
+
+        assertFalse(result.isError)
+        assertEquals(listOf("Напоминания", "Счета"), result.text.split("\n\n").map { it.lineSequence().first() })
+        assertTrue(result.text.contains("/expenses"))
+        assertFalse(result.text.contains("часовой пояс", ignoreCase = true))
+        assertFalse(result.text.contains("/timezone"))
+        assertEquals(result.text, replies.commandReply("/help"))
+        assertEquals(result.text, replies.commandReply("/help@theseus_prod"))
     }
 
     @Test
@@ -80,7 +87,6 @@ class DialogRepliesTest {
                     .joinToString("\n\n"),
                 reply.text,
             )
-            assertTrue(reply.text.contains("Сейчас могу:"))
         }
     }
 

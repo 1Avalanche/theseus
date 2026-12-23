@@ -202,7 +202,7 @@ internal class EvalHarness(
         if (expenseReport) {
             val render = ExpenseRender(Texts.load("expense/texts.properties"))
             val cards = ExpenseCards(store, render)
-            val report = ExpenseReports(cards, render, clock).report(vacationSnapshot(), 13)
+            val report = ExpenseReports(cards, render).report(vacationSnapshot(), 13)
             cards.sent(1, 1, 1, report.parts.single().operationKey, null)
         }
         val system =
@@ -255,10 +255,10 @@ internal class EvalHarness(
     private val vacationAccount = """{"id":8,"name":"Отпуск","timezone":"Europe/Moscow","version":2,"owner_participant":10}"""
     private val beach =
         """{"id":91,"kind":"purchase","date":"2026-12-21","description":"пляж","payer":13,"total":123450,"kopecks":123450,
-           "shares":[{"person":10},{"person":12}]}"""
+           "shares":[{"person":10,"kopecks":61725},{"person":12,"kopecks":61725}]}"""
     private val chocolates =
         """{"id":92,"kind":"purchase","date":"2026-12-21","description":"шоколадки","payer":13,"total":93000,"kopecks":93000,
-           "shares":[{"person":10},{"person":11},{"person":12},{"person":13}]}"""
+           "shares":[{"person":10,"kopecks":23250},{"person":11,"kopecks":23250},{"person":12,"kopecks":23250},{"person":13,"kopecks":23250}]}"""
 
     private fun vacationSnapshot() =
         objectJson(

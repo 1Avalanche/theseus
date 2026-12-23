@@ -247,7 +247,7 @@ class AgentStoreIntegrationTest {
                 OutgoingOperations(journal, endpoint).recover()
                 assertEquals(1, sent.size)
                 val flow = theseus.agent.expense.ExpenseFlow(endpoint, journal, clock)
-                assertTrue(flow.callback(input, user).text.contains("Сохранил"))
+                assertTrue(flow.callback(input, user).text.contains("Убрал счёт в архив."))
                 assertEquals(2, sent.size)
                 assertEquals(sent[0], sent[1])
                 journal.eraseUser(user.id, user.chatId, emptyList())
@@ -263,7 +263,7 @@ class AgentStoreIntegrationTest {
             val parts =
                 listOf(
                     ReplyPart(BotReply("Создать ещё одно?", listOf(listOf(Button("Создать", "rem:yes:test"))))),
-                    ReplyPart(BotReply("Поставил: «Купить хлеб»."), "$id:tool:1"),
+                    ReplyPart(BotReply("Сохранено"), "expense-v2:{}", "<b>Сохранено</b>"),
                 )
             store(pool()).use { journal ->
                 journal.beginEvent(EventSnapshot(Incoming(id, user.chatId), user, null, dialogue = true))

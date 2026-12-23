@@ -32,10 +32,17 @@ internal suspend fun TripDialogue.sochi() {
     val card = save("создай счет Сочи, я Настя, Оля и Олег")
     ledger("Сочи", 0, 0)
     save("Олег 1200 пляж за меня и Олю, еще 900 шоколадки на всех")
-    ledger("Сочи", 2100, 2)
-    val people = click(card, "По участникам")
-    val report = click(people, "Олег")
-    tripCheck("пляж за Настя, Оля" in report.reply.text && "шоколадки за всех" in report.reply.text, "В отчёте неверные получатели.")
+    val initial = ledger("Сочи", 2100, 2)
+    val report = click(card, "По участникам")
+    val beach = initial.purchases.single { it.totalKopecks == 120_000L }
+    val chocolates = initial.purchases.single { it.totalKopecks == 90_000L }
+    val ids = initial.participants.associate { it.name to it.id }
+    tripCheck(
+        beach.shares.map { it.participantId }.toSet() == setOf(ids.getValue("Настя"), ids.getValue("Оля")) &&
+            chocolates.shares.map { it.participantId }.toSet() == ids.values.toSet(),
+        "У покупок неверные получатели.",
+    )
+    tripCheck("За: Настя, Оля" in report.reply.text && "Оплачено: 2 100 ₽" in report.reply.text, "В отчёте нет данных по покупкам Олега.")
     save("ой за пляж было 1500", report)
     ledger("Сочи", 2400, 2)
     save("и шоколадки 600 на самом деле", report)

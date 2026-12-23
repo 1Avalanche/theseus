@@ -14,12 +14,15 @@ import dev.inmo.tgbotapi.types.RawChatId
 import dev.inmo.tgbotapi.types.buttons.InlineKeyboardButtons.CallbackDataInlineKeyboardButton
 import dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup
 import dev.inmo.tgbotapi.types.chat.PrivateChat
+import dev.inmo.tgbotapi.types.message.HTMLParseMode
 import dev.inmo.tgbotapi.types.message.content.TextContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import theseus.agent.pipeline.MessageHandler
 import theseus.agent.system.AgentStore
@@ -88,7 +91,7 @@ class TelegramBotRunner(
         }
     }
 
-    private suspend fun process(
+    internal suspend fun process(
         input: Incoming,
         sourceTime: java.time.Instant? = null,
     ) = locked(input.chatId) {
@@ -103,14 +106,36 @@ class TelegramBotRunner(
             store.delivered(input.id)
         } else {
             val event = system.beginDialogue(input)
-            bot.sendActionTyping(ChatId(RawChatId(input.chatId)))
-            val response =
-                handler
-                    .handleReply(input.chatId, requireNotNull(input.text), input.id, input.replyMessageId, sourceTime)
-                    ?: system.resume(event)
-            store.finishWithParts(input.id, response)
-            send(input.chatId, response, input.id)
-            store.delivered(input.id)
+            coroutineScope {
+                val typing = launch { refreshTyping(input.chatId) }
+                try {
+                    val response =
+                        handler
+                            .handleReply(input.chatId, requireNotNull(input.text), input.id, input.replyMessageId, sourceTime)
+                            ?: system.resume(event)
+                    store.finishWithParts(input.id, response)
+                    send(input.chatId, response, input.id, typing)
+                    store.delivered(input.id)
+                } finally {
+                    typing.cancel()
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshTyping(chatId: Long) {
+        val chat = ChatId(RawChatId(chatId))
+        while (true) {
+            try {
+                withTimeoutOrNull(TYPING_REQUEST_TIMEOUT_MS) { bot.sendActionTyping(chat) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (
+                @Suppress("TooGenericExceptionCaught") e: Exception,
+            ) {
+                log.debug("Не удалось обновить статус «печатает»: {}", e.javaClass.simpleName)
+            }
+            delay(TYPING_REFRESH_MS)
         }
     }
 
@@ -118,6 +143,7 @@ class TelegramBotRunner(
         chatId: Long,
         reply: BotReply,
         eventId: String,
+        typing: Job? = null,
     ) {
         reply.clearKeyboardMessageId?.let {
             try {
@@ -127,29 +153,47 @@ class TelegramBotRunner(
                 if (e.response.errorCode != BAD_REQUEST) throw e
             }
         }
-        for ((part, operationKey) in store.replyParts(eventId, reply)) {
+        for ((part, operationKey, html) in store.replyParts(eventId, reply)) {
             if (part.text.isBlank()) continue
             val keyboard =
                 part.buttons.takeIf { it.isNotEmpty() }?.let { rows ->
                     InlineKeyboardMarkup(rows.map { row -> row.map { CallbackDataInlineKeyboardButton(it.text, it.data) } })
                 }
             // Длинные административные списки делятся без parse_mode и без интерпретации текста как Markdown.
-            telegramChunks(part.text).forEachIndexed { index, chunk ->
-                val sent = bot.sendTextMessage(ChatId(RawChatId(chatId)), chunk, replyMarkup = if (index == 0) keyboard else null)
-                if (operationKey?.let { theseus.agent.expense.expenseLinkPayload(it) } != null && expenses != null) {
-                    val userId =
-                        store
-                            .findEvent(eventId)
-                            ?.snapshot
-                            ?.user
-                            ?.id
-                    if (userId != null) expenses.sent(userId, chatId, sent.messageId.long, operationKey, eventId)
-                } else {
-                    replyLinks?.sent(eventId, chatId, sent.messageId.long, part, operationKey)
-                }
+            val chunks = html?.let(::listOf) ?: telegramChunks(part.text)
+            chunks.forEachIndexed { index, chunk ->
+                val sent =
+                    bot.sendTextMessage(
+                        ChatId(RawChatId(chatId)),
+                        chunk,
+                        parseMode = html?.let { HTMLParseMode },
+                        replyMarkup = if (index == 0) keyboard else null,
+                    )
+                typing?.cancel()
+                recordReply(chatId, sent.messageId.long, eventId, part, operationKey)
             }
         }
         reply.adminNotice?.let { bot.sendTextMessage(ChatId(RawChatId(adminChatId)), it) }
+    }
+
+    private suspend fun recordReply(
+        chatId: Long,
+        messageId: Long,
+        eventId: String,
+        part: BotReply,
+        operationKey: String?,
+    ) {
+        if (operationKey?.let { theseus.agent.expense.expenseLinkPayload(it) } != null && expenses != null) {
+            val userId =
+                store
+                    .findEvent(eventId)
+                    ?.snapshot
+                    ?.user
+                    ?.id
+            if (userId != null) expenses.sent(userId, chatId, messageId, operationKey, eventId)
+        } else {
+            replyLinks?.sent(eventId, chatId, messageId, part, operationKey)
+        }
     }
 
     private suspend fun recover() {
@@ -190,6 +234,8 @@ class TelegramBotRunner(
     companion object {
         private const val BAD_REQUEST = 400
         private const val RECOVERY_INTERVAL_MS = 30_000L
+        private const val TYPING_REFRESH_MS = 3_000L
+        private const val TYPING_REQUEST_TIMEOUT_MS = 1_000L
     }
 }
 

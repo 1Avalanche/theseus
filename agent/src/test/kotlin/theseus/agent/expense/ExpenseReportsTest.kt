@@ -2,7 +2,9 @@ package theseus.agent.expense
 
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -259,23 +261,21 @@ class ExpenseReportsTest {
                 ),
                 user,
             )
-            val people = click(main, "По участникам")
-            val person = click(people, "Саша")
+            val person = click(main, "По участникам")
             val dates = click(main, "По датам")
             val final = click(main, "Финальный подсчёт")
-            val heading = "Дача · Всего потрачено: 1 000 ₽"
-            assertEquals("$heading\nСаша оплатил(а) всего: 700 ₽\n1. 10.07.2026 700 ₽ - Пляж за Маша, Аня", person.text)
-            assertEquals(
-                "$heading\nМаша оплатил(а) всего: 300 ₽\n1. 11.07.2026 300 ₽ - Еда за всех",
-                click(people, "Маша").text,
-            )
-            assertEquals(
-                "$heading\n10.07.2026\n    Саша оплатил(а) 700 ₽ Пляж за Маша, Аня\n\n11.07.2026\n    Маша оплатил(а) 300 ₽ Еда за всех",
-                dates.text,
-            )
+            assertTrue(person.text.contains("Саша · 0 ₽\nОплачено: 700 ₽\nДоля расходов: 100 ₽"), person.text)
+            assertTrue(person.text.contains("1. Пляж\n10 июля 2026 · Оплачено: 700 ₽"), person.text)
+            assertTrue(person.text.contains("1. Пляж\n10 июля 2026 · Доля: 350 ₽"), person.text)
+            assertTrue(requireNotNull(person.parts.single().html).contains("<blockquote expandable>"))
+            assertTrue(dates.text.startsWith("Дача / По датам\n\nОбщие расходы: 1 000 ₽"))
+            assertTrue(dates.text.contains("10 июля 2026 · 700 ₽\n\n1. Пляж — 700 ₽\nОплата: Саша"), dates.text)
+            assertTrue(dates.text.contains("11 июля 2026 · 300 ₽\n\n2. Еда — 300 ₽\nОплата: Маша"), dates.text)
             assertFalse(main.text.contains("→"))
-            assertTrue(final.text.contains("Маша → Саша · 350 ₽"))
-            assertTrue(listOf(person, dates, final).all { it.buttons.isEmpty() })
+            assertTrue(final.text.contains("Маша → Саша\n350 ₽"))
+            assertTrue(final.text.contains("1 перевод на общую сумму 350 ₽."))
+            assertTrue(listOf(dates, final).all { it.buttons.isEmpty() })
+            assertEquals(main.text, click(person, "‹ К счёту").text)
             flow.sent(user.id, user.chatId, 503, person.parts.single().operationKey)
             val args = """{"action":"edit_purchase","number":1,"purchases":[{"amount":"1243"}]}"""
             val llm = FakeLlm(ChatMessage(Role.ASSISTANT, null, listOf(ToolCall("1", EXPENSE_TOOL, args))))
@@ -291,6 +291,32 @@ class ExpenseReportsTest {
             assertEquals(1L, preview.number("entry"))
             assertEquals(124300L, preview.rows("purchases").single().number("kopecks"))
             assertTrue(core.commits.isEmpty())
+        }
+
+    @Test
+    fun `long reports preserve reply numbers across pages and reject stale navigation`() =
+        runTest {
+            val core = FixtureCore(expandedReport = true)
+            val flow = flow(core, InMemoryAgentStore())
+            val first = flow.intent(user, "dates", """{"action":"view","view":"date"}""", null, now)
+            val next = first.buttons.single().single()
+            assertEquals("Дальше", next.text)
+            assertTrue(next.data.toByteArray().size <= 64)
+            val second = flow.callback(Incoming("dates-2", user.chatId, callback = next.data), user)
+            val shown = Regex("""(?m)^(\d+)\. (Запись \d+)""").find(second.text)!!
+            val number = shown.groupValues[1].toInt()
+            assertTrue(number > 1)
+            flow.sent(user.id, user.chatId, 512, second.parts.single().operationKey)
+            val link = requireNotNull(flow.link(user, 512))
+            val linkedEntry = link.entry(number)
+            assertEquals(shown.groupValues[2], linkedEntry?.description?.substringBefore(" —"))
+            assertEquals(null, link.entry(1))
+            assertTrue(first.text.length <= 4000 && second.text.length <= 4000)
+
+            core.version++
+            val refreshed = flow.callback(Incoming("dates-changed", user.chatId, callback = next.data), user)
+            assertTrue(refreshed.text.startsWith("Счёт или карточка изменились"), refreshed.text)
+            assertTrue(refreshed.buttons.flatten().any { it.text == "По датам" })
         }
 
     @Test
@@ -351,10 +377,13 @@ class ExpenseReportsTest {
 
     private inner class FixtureCore(
         private val balance: Long = 0,
+        private val expandedReport: Boolean = false,
     ) : SystemCore {
+        var version = 2L
         val requests = mutableListOf<JsonObject>()
         val commits = mutableListOf<UUID>()
 
+        @Suppress("LongMethod") // Независимые фикстуры ответов core.
         override suspend fun request(
             method: String,
             path: String,
@@ -365,7 +394,13 @@ class ExpenseReportsTest {
             requests += request
             val state =
                 JsonObject(
-                    snapshot + json("""{"balances":[{"person":10,"balance":$balance},{"person":12,"balance":${-balance}}]}"""),
+                    snapshot +
+                        ("account" to JsonObject(snapshot.obj("account") + ("version" to JsonPrimitive(version)))) +
+                        json(
+                            """{"balances":[{"person":10,"balance":$balance,"paid":30000,"share":45000},
+                                {"person":11,"balance":0,"paid":0,"share":45000},
+                                {"person":12,"balance":${-balance},"paid":70000,"share":10000}]}""",
+                        ),
                 )
             if (operationId != null) {
                 commits += operationId
@@ -396,16 +431,7 @@ class ExpenseReportsTest {
                             """{"id":91,"kind":"purchase","date":"2026-07-12","description":"Пляж","payer":12,"total":144000,
                         "kopecks":144000,"category":7,"shares":[{"person":10},{"person":11}]}""",
                         )
-                    request.string("action") == "report" ->
-                        JsonObject(
-                            state +
-                                json(
-                                    """{"purchases":[
-                        {"id":2,"date":"2026-07-11","description":"Еда","payer":10,"total":30000,"shares":[{"person":10},{"person":11},{"person":12}]},
-                        {"id":1,"date":"2026-07-10","description":"Пляж","payer":12,"total":70000,"shares":[{"person":10},{"person":11}]}
-                        ]}""",
-                                ),
-                        )
+                    request.string("action") == "report" -> JsonObject(state + ("purchases" to reportPurchases()))
                     request.string("action") == "snapshot" ->
                         JsonObject(
                             state + json("""{"transfers":[{"from":10,"to":12,"kopecks":35000}]}"""),
@@ -416,6 +442,28 @@ class ExpenseReportsTest {
                     else -> error("Неожиданный вызов")
                 }
             return RestReply(200, response)
+        }
+
+        private fun reportPurchases(): JsonArray {
+            val rows =
+                json(
+                    """{"purchases":[
+                        {"id":2,"date":"2026-07-11","description":"Еда","payer":10,"total":30000,
+                         "shares":[{"person":10,"kopecks":10000},{"person":11,"kopecks":10000},{"person":12,"kopecks":10000}]},
+                        {"id":1,"date":"2026-07-10","description":"Пляж","payer":12,"total":70000,
+                         "shares":[{"person":10,"kopecks":35000},{"person":11,"kopecks":35000}]}
+                        ]}""",
+                ).rows("purchases")
+            return if (expandedReport) {
+                JsonArray(
+                    List(25) { index ->
+                        val row = rows.first().with("description", "Запись $index — " + "длинное название ".repeat(30))
+                        JsonObject(row + ("id" to JsonPrimitive(index + 1)))
+                    },
+                )
+            } else {
+                JsonArray(rows)
+            }
         }
     }
 }

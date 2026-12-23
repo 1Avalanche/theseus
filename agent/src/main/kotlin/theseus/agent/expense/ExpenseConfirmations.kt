@@ -10,8 +10,11 @@ import theseus.agent.core.CoreUser
 import theseus.agent.system.BotReply
 import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 /** Формирует карточку на основе предпросмотра core и сохраняет параметры подтверждения. */
+@Suppress("TooManyFunctions") // Черновики и предпросмотры используют один путь подтверждения.
 internal class ExpenseConfirmations(
     private val cards: ExpenseCards,
     private val render: ExpenseRender,
@@ -56,13 +59,13 @@ internal class ExpenseConfirmations(
                         },
                 )
             }
-        val reply = BotReply((listOf(render.text("choose")) + descriptions).joinToString("\n"), buttons)
         val choices =
             candidates.map {
                 AccountChoice(it.requiredNumber("id"), it.string("name").orEmpty(), it.string("archived_at") == null)
             }
-        return cards.linked(
-            reply,
+        return cards.formatted(
+            listOf("<b>" + render.text("choose") + "</b>") + descriptions.map(::escapeExpenseHtml),
+            buttons,
             ExpenseLink(entries = link?.entries.orEmpty(), draft = intent, source = source.toString(), choices = choices, view = "choice"),
         )
     }
@@ -177,6 +180,7 @@ internal class ExpenseConfirmations(
         key: String,
         body: JsonObject,
         prompt: String? = null,
+        entryNumber: Int? = null,
     ): BotReply {
         val beforeWrite = read(user, JsonObject(body + ("preview" to JsonPrimitive(true))))
         val action = body.string("action")
@@ -188,35 +192,75 @@ internal class ExpenseConfirmations(
         val duplicate = beforeWrite.boolean("duplicate")
         val former = beforeWrite["before"] as? JsonObject
         val after = beforeWrite.rows("after")
-        val bullet = render.confirmationPrompt(action, duplicate, body.string("name").orEmpty())
-        val name = snapshot.obj("account").string("name").orEmpty()
-        val lines = mutableListOf(prompt ?: if (action == "purchase") render.text("account_heading", "name" to name) else name)
-        if (former != null) lines += render.text("before", "entry" to render.entry(snapshot, former))
-        lines +=
-            after.map {
-                val compact =
-                    (action == "purchase" || prompt != null) &&
-                        it.rows("shares").mapNotNull { share -> share.number("person") }.toSet() ==
-                        ExpensePeople(snapshot).active().toSet()
-                val text = render.entry(snapshot, it, compact)
-                if (former == null) text else render.text("after", "entry" to text)
+        val blocks =
+            when {
+                former != null && after.isNotEmpty() -> render.edit(snapshot, former, after.single(), entryNumber)
+                former != null ->
+                    listOf(
+                        render.heading(snapshot, "void_heading"),
+                        render.entry(snapshot, former, number = entryNumber, showDate = true),
+                        render.html("void_confirm"),
+                    )
+                action == "archive" || action == "reopen" -> render.summary(snapshot, "brief") + render.html("${action}_confirm")
+                else -> newEntries(snapshot, body, beforeWrite, prompt)
             }
-        val total = beforeWrite.number("batch_total")
-        if (prompt != null && body.rows("initial_purchases").isNotEmpty()) {
-            if (after.size != body.rows("initial_purchases").size || total == null) clarify("failed")
-            lines += render.text("initial_total", "amount" to money(total))
-        } else if (after.size > 1 && total != null) {
-            lines += render.text("batch_total", "amount" to money(total))
-        }
-        if (action == "archive") lines += render.summary(snapshot, "brief")
-        if ((action != "purchase" && prompt == null) || duplicate) lines += bullet
         val confirmed =
             when {
                 duplicate -> JsonObject(body + ("force" to JsonPrimitive(true)))
                 action == "categorize" -> JsonObject(body + ("entries" to JsonArray(after.map { JsonPrimitive(it.requiredNumber("id")) })))
                 else -> body
             }
-        return confirm(user, key, confirmed, lines.joinToString("\n"), duplicate)
+        val notice = if (duplicate) listOf(render.html("duplicate")) else emptyList()
+        return confirm(user, key, confirmed, blocks + notice, duplicate)
+    }
+
+    private fun newEntries(
+        snapshot: JsonObject,
+        body: JsonObject,
+        preview: JsonObject,
+        prompt: String?,
+    ): List<String> {
+        val action = body.string("action")
+        val entries = preview.rows("after")
+        val initial = body.rows("initial_purchases")
+        val total = preview.number("batch_total")
+        if (initial.isNotEmpty() && (entries.size != initial.size || total == null)) clarify("failed")
+        val title =
+            if (prompt == null) {
+                render.heading(snapshot, "new_operation")
+            } else {
+                escapeExpenseHtml(prompt)
+            }
+        val subtotal =
+            if (total != null && (initial.isNotEmpty() || entries.size > 1)) {
+                listOf(render.html(if (initial.isEmpty()) "batch_total" else "initial_total", "amount" to money(total)))
+            } else {
+                emptyList()
+            }
+        val question =
+            when {
+                action in setOf("purchase", "repayment") || prompt != null -> emptyList()
+                action == "categorize" -> listOf(render.html("category_confirm", "name" to body.string("name").orEmpty()))
+                else -> listOf(render.html("confirm"))
+            }
+        val rows = newEntryRows(snapshot, entries, action == "purchase" || initial.isNotEmpty())
+        return listOf(title) + rows + subtotal + question
+    }
+
+    private fun newEntryRows(
+        snapshot: JsonObject,
+        entries: List<JsonObject>,
+        draft: Boolean,
+    ): List<String> {
+        val today =
+            snapshot.obj("account").string("timezone")?.let { zone ->
+                LocalDate.ofInstant(clock.instant(), ZoneId.of(zone)).toString()
+            }
+        return entries.map { row ->
+            val date = row.string("date")
+            val showDate = row.string("kind") == "repayment" || (date != null && today != null && date != today)
+            render.entry(snapshot, row, showDate = showDate, draft = draft)
+        }
     }
 
     private suspend fun group(
@@ -233,7 +277,7 @@ internal class ExpenseConfirmations(
         val label = if (scope == "archive") "archive_clear_confirm" else "delete_confirm"
         val issued = clock.instant()
         val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", wire, issued)
-        return cards.linkedJournal(
+        return cards.formatted(
             render.groupDeletion(scope, accounts),
             listOf(listOf(yes, cards.cancel(yes))),
             ExpenseLink(source = issued.toString(), view = "confirmation", expected = "button"),
@@ -244,7 +288,7 @@ internal class ExpenseConfirmations(
         user: CoreUser,
         key: String,
         body: JsonObject,
-        text: String,
+        blocks: List<String>,
         duplicate: Boolean = false,
     ): BotReply {
         val action = body.string("action")
@@ -258,8 +302,9 @@ internal class ExpenseConfirmations(
             }
         val issued = clock.instant()
         val yes = cards.button(user, "$key:confirm", render.text("button.$label"), "confirm", body, issued)
-        return cards.linked(
-            BotReply(text, listOf(listOf(yes, cards.cancel(yes)))),
+        return cards.formatted(
+            blocks,
+            listOf(listOf(yes, cards.cancel(yes))),
             ExpenseLink(
                 body.number("account"),
                 source = issued.toString(),

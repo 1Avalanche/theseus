@@ -1,15 +1,21 @@
 package theseus.agent.system
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.util.UUID
 
 @Serializable
 data class ReplyPart(
     val reply: BotReply,
     val operationKey: String? = null,
+    @Transient val html: String? = null,
 )
 
 internal fun combineReminderReplies(parts: List<ReplyPart>): BotReply {
@@ -24,7 +30,15 @@ suspend fun AgentStore.finishWithParts(
 ) {
     if (reply.parts.isNotEmpty()) {
         val userId = requireNotNull(findEvent(eventId)?.snapshot?.user).id
-        val data = JsonObject(mapOf("parts" to Json.encodeToJsonElement(ListSerializer(ReplyPart.serializer()), reply.parts)))
+        val data =
+            JsonObject(
+                buildMap {
+                    put("parts", Json.encodeToJsonElement(ListSerializer(ReplyPart.serializer()), reply.parts))
+                    if (reply.parts.any { it.html != null }) {
+                        put("html", JsonArray(reply.parts.map { it.html?.let(::JsonPrimitive) ?: JsonNull }))
+                    }
+                },
+            )
         beginOperation(
             Outgoing(UUID.randomUUID(), "$eventId:reply-parts", "REPLY_PARTS", "/reply-parts", JsonObject(emptyMap()), userId),
             RestReply(REPLY_PARTS_SAVED, data),
@@ -45,8 +59,13 @@ suspend fun AgentStore.replyParts(
             .singleOrNull { it.first.eventKey == "$eventId:reply-parts" }
             ?.second
             ?.body
-            ?.get("parts")
-    val parts = saved?.let { Json.decodeFromJsonElement(ListSerializer(ReplyPart.serializer()), it) }
+    val html = saved?.get("html") as? JsonArray
+    val parts =
+        saved?.get("parts")?.let { encoded ->
+            Json.decodeFromJsonElement(ListSerializer(ReplyPart.serializer()), encoded).mapIndexed { index, part ->
+                part.copy(html = (html?.getOrNull(index) as? JsonPrimitive)?.contentOrNull)
+            }
+        }
     val combined = parts?.let(::combineReminderReplies)
     return if (combined?.text == reply.text && combined.buttons == reply.buttons) parts else listOf(ReplyPart(reply))
 }
