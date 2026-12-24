@@ -395,7 +395,8 @@ class ReminderService(
     ): Reminder =
         atomic(userId) {
             val old = requireReminder(userId, id)
-            if (old.status !in setOf(ReminderStatus.ACTIVE, ReminderStatus.PAUSED)) invalidState()
+            val completedOneTime = old.status == ReminderStatus.DONE && old.recurrenceRule == null
+            if (!completedOneTime && old.status !in setOf(ReminderStatus.ACTIVE, ReminderStatus.PAUSED)) invalidState()
             validateScope(old, scope, occurrenceLocal)
             verify(confirmation, fingerprint(listOf(old) + children(userId, id)))
             val now = clock.instant()
