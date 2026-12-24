@@ -265,8 +265,17 @@ class MessageHandler(
                 ReplyTarget.NoReply -> turn.recentEvent?.let { expectations?.recent(user, it) }
                 else -> null
             } ?: return null
-        return continueTopic(user, eventId, text, pending, zone, now, budget)
-            ?: BotReply(texts.get("reply.clarify_topic")).takeIf { turn.target is ReplyTarget.TopicReply }
+        val reply =
+            when (pending.action) {
+                PendingAction.DELETE_ALL -> continueTopic(user, eventId, text, pending, zone, now, budget)
+                PendingAction.DELETE_REMINDER -> continueReminderChoice(user, eventId, text, pending, zone, now, budget)
+            }
+        return reply ?: when {
+            turn.target !is ReplyTarget.TopicReply -> null
+            pending.answer != ExpectedAnswer.REMINDER_ID -> BotReply(texts.get("reply.clarify_topic"))
+            !pending.isCurrent(now) -> BotReply(texts.get("reply.topic_expired"))
+            else -> repeatReminderChoice(pending)
+        }
     }
 
     private suspend fun directExpense(
@@ -320,7 +329,7 @@ class MessageHandler(
         now: Instant,
         budget: TurnBudget,
     ): BotReply? {
-        if (pending.answer != ExpectedAnswer.DOMAIN || pending.action != PendingAction.DELETE_ALL) return null
+        if (pending.answer != ExpectedAnswer.DOMAIN) return null
         val answer = TopicAnswer.parse(text) ?: return null
         if (answer == TopicAnswer.CANCEL) return BotReply(texts.get("reply.topic_cancelled"))
         if (!pending.isCurrent(now)) return BotReply(texts.get("reply.topic_expired"))
@@ -333,6 +342,32 @@ class MessageHandler(
         } else {
             expenses?.directRequest(user, eventId, ExpenseRequest.DeleteGroup(answer.expenseScope), null, null, false, now)
         }
+    }
+
+    @Suppress("ReturnCount") // Читаем карточку только после проверки выбора из выданного списка.
+    private suspend fun continueReminderChoice(
+        user: CoreUser,
+        eventId: String,
+        text: String,
+        pending: TopicExpectation,
+        zone: ZoneId,
+        now: Instant,
+        budget: TurnBudget,
+    ): BotReply? {
+        if (actions == null || pending.answer != ExpectedAnswer.REMINDER_ID) return null
+        if (TopicAnswer.parse(text) == TopicAnswer.CANCEL) return BotReply(texts.get("reply.topic_cancelled"))
+        val choice = REMINDER_CHOICE.matchEntire(text)?.groupValues?.get(1) ?: return null
+        if (!pending.isCurrent(now)) return BotReply(texts.get("reply.topic_expired"))
+        val id = choice.toLongOrNull()
+        if (id == null || id !in pending.reminderIds) return repeatReminderChoice(pending)
+        val target = replyTargets.load(user, ListReference(id))
+        target.unavailable?.let { return BotReply(it) }
+        return executeDirect(user, ReminderRequests.delete(id, target.recurring), eventId, zone, now, budget)
+    }
+
+    private fun repeatReminderChoice(pending: TopicExpectation): BotReply {
+        val reply = BotReply(texts.get("reply.reminder_choice_repeat"))
+        return expectations?.withExpectation(reply, pending) ?: reply
     }
 
     private suspend fun turnToolsContext(
@@ -414,24 +449,29 @@ class MessageHandler(
         budget: TurnBudget,
     ): BotReply? {
         val reference = turn.reference
-        val call =
-            if (turn.target == ReplyTarget.NoReply) {
-                if (SERIES_DELETE_ANSWER.matches(text)) {
-                    continueSeriesDelete(user, eventId, turn.recentEvent, zone, now, budget)?.let { return it }
-                }
-                ReminderRequests.create(text) ?: namedDelete(user, text)
-            } else if (reference?.id != null && actions != null) {
+        return when {
+            turn.target == ReplyTarget.NoReply -> {
+                val series =
+                    if (SERIES_DELETE_ANSWER.matches(text)) {
+                        continueSeriesDelete(user, eventId, turn.recentEvent, zone, now, budget)
+                    } else {
+                        null
+                    }
+                series ?: ReminderRequests.create(text)?.let { executeDirect(user, it, eventId, zone, now, budget) }
+                    ?: namedDelete(user, text, eventId, zone, now, budget)
+            }
+            reference?.id != null && actions != null -> {
                 val scope = ReminderRequests.deleteScope(text) ?: return null
                 if (reference.recurring && scope.isEmpty()) {
                     val question = texts.get("reply.delete_reply_scope")
                     reference.card?.let { (_, card) -> recordQuotedView(user, "$eventId:direct", question, card, reference, now) }
-                    return BotReply(question)
+                    BotReply(question)
+                } else {
+                    executeDirect(user, ReminderRequests.delete(reference.id, reference.recurring), eventId, zone, now, budget)
                 }
-                ReminderRequests.delete(reference.id, reference.recurring)
-            } else {
-                null
             }
-        return call?.let { executeDirect(user, it, eventId, zone, now, budget) }
+            else -> null
+        }
     }
 
     @Suppress("ReturnCount") // Продолжается только актуальный вопрос с проверенной целью.
@@ -457,25 +497,45 @@ class MessageHandler(
     private suspend fun namedDelete(
         user: CoreUser,
         text: String,
-    ): ToolCall? {
-        val query = namedDeleteQuery(text)?.takeIf { actions != null } ?: return null
+        eventId: String,
+        zone: ZoneId,
+        now: Instant,
+        budget: TurnBudget,
+    ): BotReply? {
+        val matches = namedDeleteMatches(user, text)
+        if (matches.size > 1) return askReminderChoice(matches, zone, now)
+        val id = matches.singleOrNull()?.takeIf { it.value("kind") == "one_time" }?.numericId("id") ?: return null
+        return executeDirect(user, ReminderRequests.delete(id, false), eventId, zone, now, budget)
+    }
+
+    private suspend fun namedDeleteMatches(
+        user: CoreUser,
+        text: String,
+    ): List<JsonObject> {
+        val query = namedDeleteQuery(text)?.takeIf { actions != null } ?: return emptyList()
         val args =
             buildJsonObject {
                 put("query", query)
                 put("include_done", true)
             }
         val result = core.callTool(user.id, "find_reminders", args)
-        if (result.isError) return null
+        if (result.isError) return emptyList()
         val data = Json.parseToJsonElement(result.text).jsonObject
-        if (data.value("truncated") == "true") return null
+        if (data.value("truncated") == "true") return emptyList()
         val phrase = query.split(Regex("""(?U)\s+""")).joinToString("""\s+""", transform = Regex::escape)
         val titleMatch = Regex("""(?iU)(?<![\p{L}\p{N}])$phrase(?![\p{L}\p{N}])""")
-        val match =
-            (data["candidates"] as? JsonArray)
-                .orEmpty()
-                .filterIsInstance<JsonObject>()
-                .singleOrNull { titleMatch.containsMatchIn(it.value("text")) }
-        return match?.takeIf { it.value("kind") == "one_time" }?.numericId("id")?.let { ReminderRequests.delete(it, false) }
+        return reminderCandidates(data).filter { titleMatch.containsMatchIn(it.value("text")) }
+    }
+
+    private fun askReminderChoice(
+        candidates: List<JsonObject>,
+        zone: ZoneId,
+        now: Instant,
+    ): BotReply? {
+        if (actions == null || expectations == null) return null
+        val choices = renderer.choices(candidates, zone, now, "reply.reminder_delete_choice")
+        if (choices.ids.size < 2) return null
+        return expectations.askReminderDelete(BotReply(choices.text), choices.ids, now)
     }
 
     private suspend fun executeDirect(
@@ -859,25 +919,21 @@ class MessageHandler(
         if (calls.any(::isAbout) && calls.any { it.name != DialogReplies.TOOL_NAME }) throw BudgetExceeded(StopReason.MIXED_PERSONA)
         messages += message
         val rawResults = toolContext.rawResults
-        val targetChanges = calls.filter { it.name in TARGET_CHANGES }
         val candidates = candidateResult(messages, rawResults)
         if (ToolResultContext.incompleteSelection(rawResults.values, calls)) return BotReply(texts.get("reply.search_truncated"))
+        targetChoice(calls, toolContext.reference, question, candidates, zone, now)?.let { return it }
         val results =
-            if (targetChanges.size > 1) {
-                listOf(calls.first() to ReminderExecution(null, BotReply(renderer.choices(candidates, zone, now))))
-            } else {
-                calls.mapIndexed { index, call ->
-                    budget.trace.executing(call)
-                    if (call.name in TARGET_CHANGES || call.name == "create_reminder") budget.mutationStarted = true
-                    val execution = executeCall(user, call, "$usageKey:tool:$index", session, question, budget, messages, toolContext)
-                    budget.trace.outcome(execution, index + 1)
-                    if (call.name == "list_reminders" &&
-                        execution.result?.isError == false
-                    ) {
-                        memory?.rememberList(session, execution.result.text)
-                    }
-                    call to execution
+            calls.mapIndexed { index, call ->
+                budget.trace.executing(call)
+                if (call.name in TARGET_CHANGES || call.name == "create_reminder") budget.mutationStarted = true
+                val execution = executeCall(user, call, "$usageKey:tool:$index", session, question, budget, messages, toolContext)
+                budget.trace.outcome(execution, index + 1)
+                if (call.name == "list_reminders" &&
+                    execution.result?.isError == false
+                ) {
+                    memory?.rememberList(session, execution.result.text)
                 }
+                call to execution
             }
         val rendered =
             results.map { (call, execution) ->
@@ -885,6 +941,28 @@ class MessageHandler(
                 render(call, execution, candidates, zone, now)
             }
         return finishToolRound(user, usageKey, messages, toolContext, results, rendered, question)
+    }
+
+    private fun targetChoice(
+        calls: List<ToolCall>,
+        reference: ReplyReference?,
+        question: String,
+        candidates: String?,
+        zone: ZoneId,
+        now: Instant,
+    ): BotReply? {
+        val multipleChanges = calls.count { it.name in TARGET_CHANGES } > 1
+        val asksChoice = multipleChanges || calls.singleOrNull()?.let(dialogue::approvedTopic) == "choose_reminder"
+        if (!asksChoice) return null
+        val namedDeletion = namedDeleteQuery(question) != null && !ReminderRequests.requestsCreation(question)
+        val deletionChoice =
+            if (reference == null && namedDeletion) {
+                val data = candidates?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+                askReminderChoice(reminderCandidates(data), zone, now)
+            } else {
+                null
+            }
+        return deletionChoice ?: if (multipleChanges) BotReply(renderer.choices(candidates, zone, now)) else null
     }
 
     @Suppress("ReturnCount") // Чтение возвращается модели либо завершается уточнением.
@@ -1288,6 +1366,7 @@ class MessageHandler(
 
     companion object {
         private val DELETE_ALL_REMINDERS = ToolCall("direct", "delete_reminder", """{"scope":"all"}""")
+        private val REMINDER_CHOICE = Regex("""(?iU)\s*(?:id\s*[:№#]?\s*|№\s*)?([0-9]+)[.!]?\s*""")
         private val SERIES_DELETE_ANSWER = Regex("""(?iU)\s*(?:удали\s+)?всю\s+серию[.!]?\s*""")
         private val SERIES_DELETE_TTL = Duration.ofHours(1)
         private const val SERIES_DELETE_EXPECTATION = "series_delete_expectation"

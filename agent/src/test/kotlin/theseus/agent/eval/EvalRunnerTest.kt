@@ -18,6 +18,7 @@ import theseus.agent.llm.ToolCall
 import theseus.agent.pipeline.FakeDialogs
 import theseus.agent.pipeline.ReminderActions
 import theseus.agent.pipeline.ReplyRenderer
+import theseus.agent.system.BotReply
 import theseus.agent.system.EventSnapshot
 import theseus.agent.system.InMemoryAgentStore
 import theseus.agent.system.Incoming
@@ -35,6 +36,126 @@ import java.nio.file.Path
 import java.time.LocalDateTime
 
 class EvalRunnerTest {
+    @Test fun `id continues named reminder deletion after restart with or without a quote`() =
+        runBlocking {
+            for (quoted in listOf(false, true)) {
+                val dialog = CatChoiceDialog()
+                val original = dialog.harness.state.toMap()
+                val choices = dialog.send("удали напоминание про кота")
+                assertTrue(choices.text.contains("ID 50: «Гладить кота»"), choices.text)
+                assertTrue(choices.text.contains("ID 51: «Чесать кота»"), choices.text)
+                assertFalse(choices.text.contains("ID 38"), choices.text)
+
+                val card = dialog.send("51", replyTo = dialog.lastMessageId.takeIf { quoted })
+                assertTrue(card.text.contains("Чесать кота"), card.text)
+                assertEquals(original, dialog.harness.state)
+
+                val receipt = dialog.confirm(card)
+                assertTrue(receipt.text.contains("Удалил"), receipt.text)
+                val deleted = original.getValue(51).copy(status = ReminderStatus.DELETED, nextFireAt = null)
+                assertEquals(original + (51L to deleted), dialog.harness.state)
+            }
+        }
+
+    @Test fun `an unoffered id repeats the same reminder choice and a new command clears it`() =
+        runBlocking {
+            val dialog = CatChoiceDialog()
+            dialog.send("удали напоминание про кота")
+            val calls = dialog.harness.executed.toList()
+            val rejected = dialog.send("38")
+            assertEquals(dialog.texts.get("reply.reminder_choice_repeat"), rejected.text)
+            assertTrue(rejected.buttons.isEmpty())
+            assertEquals(calls, dialog.harness.executed)
+            val card = dialog.send("ID 51")
+            assertTrue(card.buttons.isNotEmpty(), card.text)
+
+            dialog.send("удали напоминание про кота")
+            dialog.send("/help")
+            val afterHelp = dialog.send("51", llm = script(ToolCall("clarify", "assistant_reply", """{"topic":"clarify"}""")))
+            assertTrue(afterHelp.buttons.isEmpty())
+            assertTrue(
+                dialog.harness.state.values
+                    .all { it.status == ReminderStatus.ACTIVE },
+            )
+        }
+
+    @Test fun `model requested reminder choice keeps the original deletion across turns`() =
+        runBlocking {
+            val dialog = CatChoiceDialog()
+            val model =
+                script(
+                    ToolCall("find", "find_reminders", """{"query":"кошку"}"""),
+                    ToolCall("choose", "assistant_reply", """{"topic":"choose_reminder"}"""),
+                )
+            val choices = dialog.send("удали напоминание про кошку", llm = model)
+            assertTrue(choices.text.startsWith(dialog.texts.get("reply.reminder_delete_choice")), choices.text)
+            assertTrue(choices.text.contains("ID 51"))
+            val card = dialog.send("51")
+            assertTrue(card.text.contains("Чесать кота"), card.text)
+            assertTrue(card.buttons.isNotEmpty(), card.text)
+            assertTrue(
+                dialog.harness.state.values
+                    .all { it.status == ReminderStatus.ACTIVE },
+            )
+        }
+
+    @Test fun `a reminder choice expires without another lookup`() =
+        runBlocking {
+            val dialog = CatChoiceDialog()
+            dialog.send("удали напоминание про кота")
+            dialog.send("38")
+            val later = catSeriesHarness("2026-11-02T11:00")
+            val handler = later.handler(script(), dialog.store, dialog.dialogs, unusedSystem)
+            val reply = requireNotNull(handler.handleReply(1, "51", "expired-cat-choice"))
+            assertEquals(dialog.texts.get("reply.topic_expired"), reply.text)
+            assertTrue(later.executed.isEmpty())
+        }
+
+    private inner class CatChoiceDialog {
+        val harness =
+            catSeriesHarness().apply {
+                val series = state.remove(31)!!
+                state[38] = series.copy(id = 38, text = "Проверить пачки трейсов на самсе")
+                state[50] = series.copy(id = 50, text = "Гладить кота")
+                state[51] = series.copy(id = 51, text = "Чесать кота")
+            }
+        val texts = Texts.load("texts/agent.properties")
+        val store = InMemoryAgentStore()
+        val dialogs = FakeDialogs()
+        var lastMessageId = 200L
+            private set
+
+        suspend fun send(
+            text: String,
+            replyTo: Long? = null,
+            llm: LlmClient = script(),
+        ): BotReply {
+            val user = requireNotNull(harness.core.findUserByChat(1))
+            val messageId = ++lastMessageId
+            val eventId = "cat-choice-$messageId"
+            val input = Incoming(eventId, 1, text, replyMessageId = replyTo)
+            store.beginEvent(EventSnapshot(input, user, null, dialogue = true))
+            val handler = harness.handler(llm, store, dialogs, unusedSystem)
+            val reply = requireNotNull(handler.handleReply(1, text, eventId, replyTo))
+            store.finishWithParts(eventId, reply)
+            val snapshot = Json.decodeFromString<BotReply>(Json.encodeToString(reply))
+            store.finishEvent(eventId, snapshot)
+            for (part in store.replyParts(eventId, snapshot)) {
+                ReminderReplyLinks(store, dialogs, harness.clock).sent(eventId, 1, messageId, part.reply, part.operationKey)
+            }
+            store.delivered(eventId)
+            return reply
+        }
+
+        suspend fun confirm(card: BotReply): BotReply {
+            val user = requireNotNull(harness.core.findUserByChat(1))
+            val operations = McpOperations(store, harness.core)
+            val actions = ReminderActions(harness.core, store, operations, ReplyRenderer(texts), texts, harness.clock)
+            val accept = card.buttons.flatten().single { it.text == "Удалить" }
+            return requireNotNull(actions.callback(Incoming("cat-delete-confirm", 1, callback = accept.data), user))
+        }
+    }
+
     @Test fun `reply deletes a delivered reminder after confirmation`() = deleteDeliveredReminder("удали это напоминание", 100)
 
     @Test fun `delete delivered reminder by name`() = deleteDeliveredReminder("удали напоминание про корм коту", null)

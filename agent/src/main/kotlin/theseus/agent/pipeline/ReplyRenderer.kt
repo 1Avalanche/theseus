@@ -14,6 +14,14 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+internal data class ReminderChoices(
+    val text: String,
+    val ids: List<Long>,
+)
+
+internal fun reminderCandidates(result: JsonObject?): List<JsonObject> =
+    (result?.get("candidates") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+
 /**
  * Ответ пользователю после успешного инструмента — кодом по шаблону, без второго вызова LLM.
  * Нераспознанный результат → `null`: подтверждения нет, пайплайн выбирает безопасный ответ.
@@ -217,16 +225,20 @@ class ReplyRenderer(
         resultJson: String?,
         zone: ZoneId,
         now: Instant,
-    ): String {
-        val candidates = resultJson?.let(::parseObject)?.get("candidates") as? JsonArray
+    ): String = choices(reminderCandidates(resultJson?.let(::parseObject)), zone, now, "reply.choose_reminder").text
+
+    internal fun choices(
+        candidates: List<JsonObject>,
+        zone: ZoneId,
+        now: Instant,
+        promptKey: String,
+    ): ReminderChoices {
+        val displayed = candidates.mapNotNull { row -> row.numericId("id")?.takeIf { it > 0 }?.let { it to row } }.take(MAX_CHOICES_SHOWN)
         val shown =
-            candidates
-                ?.take(MAX_CHOICES_SHOWN)
-                ?.joinToString("\n") {
-                    val row = it.jsonObject
-                    texts.get("reminders.choice", mapOf("id" to row.string("id").orEmpty(), "item" to item(row, zone, now)))
-                }.orEmpty()
-        return texts.get("reply.choose_reminder") + if (shown.isEmpty()) "" else "\n$shown"
+            displayed.joinToString("\n") { (id, row) ->
+                texts.get("reminders.choice", mapOf("id" to id.toString(), "item" to item(row, zone, now)))
+            }
+        return ReminderChoices(texts.get(promptKey) + if (shown.isEmpty()) "" else "\n$shown", displayed.map { it.first })
     }
 
     private fun schedule(

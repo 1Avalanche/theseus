@@ -18,7 +18,21 @@ internal class TopicExpectations(
         now: Instant,
     ): BotReply {
         val expected = TopicExpectation(ExpectedAnswer.DOMAIN, PendingAction.DELETE_ALL, now.toString())
-        return reply.copy(parts = listOf(ReplyPart(reply, PREFIX + Json.encodeToString(expected))))
+        return withExpectation(reply, expected)
+    }
+
+    fun askReminderDelete(
+        reply: BotReply,
+        ids: List<Long>,
+        now: Instant,
+    ): BotReply = withExpectation(reply, TopicExpectation(ExpectedAnswer.REMINDER_ID, PendingAction.DELETE_REMINDER, now.toString(), ids))
+
+    fun withExpectation(
+        reply: BotReply,
+        expectation: TopicExpectation,
+    ): BotReply {
+        val prefix = if (expectation.action == PendingAction.DELETE_ALL) PREFIX else REMINDER_PREFIX
+        return reply.copy(parts = listOf(ReplyPart(reply, prefix + Json.encodeToString(expectation))))
     }
 
     suspend fun recent(
@@ -61,7 +75,11 @@ internal class TopicExpectations(
     }
 
     private fun decode(key: String): TopicExpectation? =
-        key.takeIf { it.startsWith(PREFIX) }?.removePrefix(PREFIX)?.let { Json.decodeFromString<TopicExpectation>(it) }
+        when {
+            key.startsWith(PREFIX) -> Json.decodeFromString(key.removePrefix(PREFIX))
+            key.startsWith(REMINDER_PREFIX) -> Json.decodeFromString(key.removePrefix(REMINDER_PREFIX))
+            else -> null
+        }
 
     private fun messageKey(
         chatId: Long,
@@ -71,6 +89,7 @@ internal class TopicExpectations(
     private companion object {
         const val LINK_SAVED = 200
         const val PREFIX = "topic-v1:"
+        const val REMINDER_PREFIX = "reminder-choice-v1:"
         const val METHOD = "TOPIC_LINK"
     }
 }
@@ -80,6 +99,7 @@ internal data class TopicExpectation(
     val answer: ExpectedAnswer,
     val action: PendingAction,
     val createdAt: String,
+    val reminderIds: List<Long> = emptyList(),
 ) {
     fun isCurrent(now: Instant): Boolean {
         val created = Instant.parse(createdAt)
@@ -88,7 +108,7 @@ internal data class TopicExpectation(
 }
 
 @Serializable
-internal enum class ExpectedAnswer { DOMAIN, }
+internal enum class ExpectedAnswer { DOMAIN, REMINDER_ID, }
 
 @Serializable
-internal enum class PendingAction { DELETE_ALL, }
+internal enum class PendingAction { DELETE_ALL, DELETE_REMINDER, }
