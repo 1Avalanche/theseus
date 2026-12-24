@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import org.slf4j.LoggerFactory
 import theseus.agent.core.CoreClient
 import theseus.agent.core.CoreUser
@@ -53,6 +54,7 @@ import theseus.agent.system.combineReminderReplies
 import theseus.agent.system.value
 import theseus.agent.texts.Texts
 import java.time.Clock
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -204,10 +206,9 @@ class MessageHandler(
         (turn.target as? ReplyTarget.Unavailable)?.let { return BotReply(it.text) }
         val topic = explicitTopic(text, expenses)
         val command = ExpenseRequests.parse(text)
-        val reference = turn.reference
         directTopic(user, eventId, text, turn, zone, now, budget)?.let { return it }
         directExpense(user, eventId, text, turn, topic, command, now)?.let { return it }
-        directRequest(user, text, eventId, replyMessageId, reference, zone, now, budget)?.let { return it }
+        directRequest(user, text, eventId, turn, zone, now, budget)?.let { return it }
         val messages = mutableListOf(ChatMessage(Role.SYSTEM, prompt.system(user, now)))
         budget.trace.mark("usage_check")
         usage.before(user.id)
@@ -407,20 +408,23 @@ class MessageHandler(
         user: CoreUser,
         text: String,
         eventId: String,
-        replyMessageId: Long?,
-        reference: ReplyReference?,
+        turn: TurnContext,
         zone: ZoneId,
         now: Instant,
         budget: TurnBudget,
     ): BotReply? {
+        val reference = turn.reference
         val call =
-            if (replyMessageId == null) {
+            if (turn.target == ReplyTarget.NoReply) {
+                if (SERIES_DELETE_ANSWER.matches(text)) {
+                    continueSeriesDelete(user, eventId, turn.recentEvent, zone, now, budget)?.let { return it }
+                }
                 ReminderRequests.create(text) ?: namedDelete(user, text)
             } else if (reference?.id != null && actions != null) {
                 val scope = ReminderRequests.deleteScope(text) ?: return null
                 if (reference.recurring && scope.isEmpty()) {
                     val question = texts.get("reply.delete_reply_scope")
-                    reference.card?.let { (_, card) -> recordQuotedView(user, "$eventId:direct", question, card, reference) }
+                    reference.card?.let { (_, card) -> recordQuotedView(user, "$eventId:direct", question, card, reference, now) }
                     return BotReply(question)
                 }
                 ReminderRequests.delete(reference.id, reference.recurring)
@@ -428,6 +432,26 @@ class MessageHandler(
                 null
             }
         return call?.let { executeDirect(user, it, eventId, zone, now, budget) }
+    }
+
+    @Suppress("ReturnCount") // Продолжается только актуальный вопрос с проверенной целью.
+    private suspend fun continueSeriesDelete(
+        user: CoreUser,
+        eventId: String,
+        previous: String?,
+        zone: ZoneId,
+        now: Instant,
+        budget: TurnBudget,
+    ): BotReply? {
+        val view = previous?.let { actions?.recentReply(user, it) } ?: return null
+        val expected = view[SERIES_DELETE_EXPECTATION] as? JsonObject ?: return null
+        val id = expected.numericId("reminder_id") ?: return null
+        val askedAt = Instant.parse(expected.value("created_at"))
+        if (now < askedAt || now >= askedAt.plus(SERIES_DELETE_TTL)) return BotReply(texts.get("reply.topic_expired"))
+        val target = replyTargets.load(user, ListReference(id))
+        target.unavailable?.let { return BotReply(it) }
+        if (!target.recurring) return BotReply(texts.get("reply.reply_unavailable"))
+        return executeDirect(user, ReminderRequests.delete(id, true), eventId, zone, now, budget)
     }
 
     private suspend fun namedDelete(
@@ -928,12 +952,13 @@ class MessageHandler(
         refs: List<ListReference>,
     ) {
         if (refs.isEmpty()) return
-        val data =
-            buildJsonObject {
-                put("references", Json.encodeToJsonElement(ListSerializer(ListReference.serializer()), refs))
-            }
-        actions?.recordReplyView(user, key, text, data)
+        actions?.recordReplyView(user, key, text, replyListView(refs))
     }
+
+    private fun replyListView(refs: List<ListReference>): JsonObject =
+        buildJsonObject {
+            put("references", Json.encodeToJsonElement(ListSerializer(ListReference.serializer()), refs))
+        }
 
     private suspend fun recordQuotedView(
         user: CoreUser,
@@ -941,13 +966,28 @@ class MessageHandler(
         text: String,
         card: ToolResult,
         reference: ReplyReference?,
+        seriesDeleteAskedAt: Instant? = null,
     ) {
         val occurrence = reference?.occurrence
-        if (occurrence == null) {
-            actions?.recordReplyView(user, key, text, card)
-        } else {
-            recordList(user, key, text, listOf(ListReference(requireNotNull(reference.id), occurrence)))
-        }
+        val view =
+            if (occurrence == null) {
+                Json.parseToJsonElement(card.text).jsonObject
+            } else {
+                replyListView(listOf(ListReference(requireNotNull(reference.id), occurrence)))
+            }
+        val data =
+            if (seriesDeleteAskedAt == null) {
+                view
+            } else {
+                buildJsonObject {
+                    view.forEach { (field, value) -> put(field, value) }
+                    putJsonObject(SERIES_DELETE_EXPECTATION) {
+                        put("reminder_id", requireNotNull(reference?.id))
+                        put("created_at", seriesDeleteAskedAt.toString())
+                    }
+                }
+            }
+        actions?.recordReplyView(user, key, text, data)
     }
 
     private fun candidateResult(
@@ -1248,6 +1288,9 @@ class MessageHandler(
 
     companion object {
         private val DELETE_ALL_REMINDERS = ToolCall("direct", "delete_reminder", """{"scope":"all"}""")
+        private val SERIES_DELETE_ANSWER = Regex("""(?iU)\s*(?:удали\s+)?всю\s+серию[.!]?\s*""")
+        private val SERIES_DELETE_TTL = Duration.ofHours(1)
+        private const val SERIES_DELETE_EXPECTATION = "series_delete_expectation"
         private val PAYMENT = Regex("""(?iuU)\b(?:платил[аи]?|заплатил[аи]?|оплатил[аи]?|купил[аи]?)\b""")
         private val PRICE = Regex("""(?iuU)\b\d+\s+за\s+\p{L}""")
         private val REPLY_PURCHASE = Regex("""(?iuU)^\s*(?:ещ[её]\s+)?я\s*(?:\([\p{L} -]+\)\s*)?[-–—:]?\s*\d+(?:[.,]\d{1,2})?\s+\p{L}""")

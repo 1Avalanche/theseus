@@ -140,6 +140,95 @@ class EvalRunnerTest {
             assertEquals(original, harness.state)
         }
 
+    @Test fun `plain series scope answer after restart prepares deletion of the quoted reminder`() =
+        runBlocking {
+            val harness = catSeriesHarness()
+            val original = harness.state.toMap()
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            val user = requireNotNull(harness.core.findUserByChat(1))
+            askCatSeriesScope(harness, store, dialogs)
+            store.delivered("cat-scope")
+
+            val restarted = harness.handler(script(), store, dialogs, unusedSystem)
+            val reply = requireNotNull(restarted.handleReply(1, "всю серию", "cat-series"))
+            assertTrue(reply.text.contains("Купить корм коту"), reply.text)
+            val accept = reply.buttons.flatten().single { it.text == "Удалить" }
+            assertEquals(original, harness.state)
+
+            val texts = Texts.load("texts/agent.properties")
+            val operations = McpOperations(store, harness.core)
+            val actions = ReminderActions(harness.core, store, operations, ReplyRenderer(texts), texts, harness.clock)
+            val confirmed = requireNotNull(actions.callback(Incoming("confirm-cat-series", 1, callback = accept.data), user))
+            assertTrue(confirmed.text.contains("Удалил"), confirmed.text)
+            assertEquals(ReminderStatus.DELETED, harness.state.getValue(31).status)
+        }
+
+    @Test fun `plain scope answer cannot resume an undelivered or superseded question`() =
+        runBlocking {
+            for (superseded in listOf(false, true)) {
+                val harness = catSeriesHarness()
+                val store = InMemoryAgentStore()
+                val dialogs = FakeDialogs()
+                askCatSeriesScope(harness, store, dialogs)
+                val clarify = ToolCall("clarify", "assistant_reply", """{"topic":"clarify"}""")
+                val handler = harness.handler(script(clarify), store, dialogs, unusedSystem)
+                if (superseded) {
+                    store.delivered("cat-scope")
+                    handler.handleReply(1, "/help", "interruption")
+                }
+                val calls = harness.executed.toList()
+                val reply = requireNotNull(handler.handleReply(1, "всю серию", "cat-series"))
+                assertTrue(reply.buttons.isEmpty(), reply.text)
+                assertEquals(calls, harness.executed)
+                assertEquals(ReminderStatus.ACTIVE, harness.state.getValue(31).status)
+            }
+        }
+
+    @Test fun `plain scope answer expires one hour after the question`() =
+        runBlocking {
+            val store = InMemoryAgentStore()
+            val dialogs = FakeDialogs()
+            askCatSeriesScope(catSeriesHarness(), store, dialogs)
+            store.delivered("cat-scope")
+
+            val later = catSeriesHarness("2026-11-02T11:00")
+            val handler = later.handler(script(), store, dialogs, unusedSystem)
+            val reply = requireNotNull(handler.handleReply(1, "всю серию", "cat-series"))
+            assertEquals(Texts.load("texts/agent.properties").get("reply.topic_expired"), reply.text)
+            assertTrue(reply.buttons.isEmpty())
+            assertTrue(later.executed.isEmpty())
+        }
+
+    private fun catSeriesHarness(now: String = "2026-11-02T10:00"): EvalHarness =
+        EvalHarness(
+            data(),
+            objectJson(
+                """{"id":"cat-series-scope","fixture":"cat_reply","input":"удали это напоминание",
+                    "context":{"now_local":"$now"},"expect":{"calls":[]}}""",
+            ),
+        ).apply {
+            state[31] = state.getValue(31).copy(text = "Купить корм коту")
+        }
+
+    private suspend fun askCatSeriesScope(
+        harness: EvalHarness,
+        store: InMemoryAgentStore,
+        dialogs: FakeDialogs,
+    ) {
+        val text = "удали это напоминание"
+        val event = "cat-scope"
+        val user = requireNotNull(harness.core.findUserByChat(1))
+        val system = SystemCore { _, _, _, _ -> RestReply(200, objectJson("""{"reminder_id":31,"occurrence_local":"2026-11-02T10:00"}""")) }
+        val handler = harness.handler(script(), store, dialogs, system)
+        store.beginEvent(EventSnapshot(Incoming(event, 1, text, replyMessageId = 99), user, null, dialogue = true))
+        val reply = requireNotNull(handler.handleReply(1, text, event, 99))
+        assertEquals(Texts.load("texts/agent.properties").get("reply.delete_reply_scope"), reply.text)
+        store.finishWithParts(event, reply)
+        ReminderReplyLinks(store, dialogs, harness.clock).sent(event, 1, 200, reply)
+        assertEquals(31L, dialogs.replyList(1, 200, harness.clock.instant())?.single()?.reminderId)
+    }
+
     @Test fun `completed creation in history cannot execute alongside current request or alone`() =
         runBlocking {
             val harness = traceHarness()
