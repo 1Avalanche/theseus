@@ -50,6 +50,7 @@ import theseus.agent.system.TopicExpectation
 import theseus.agent.system.TopicExpectations
 import theseus.agent.system.UsageRecorder
 import theseus.agent.system.combineReminderReplies
+import theseus.agent.system.value
 import theseus.agent.texts.Texts
 import java.time.Clock
 import java.time.Instant
@@ -414,7 +415,7 @@ class MessageHandler(
     ): BotReply? {
         val call =
             if (replyMessageId == null) {
-                ReminderRequests.create(text)
+                ReminderRequests.create(text) ?: namedDelete(user, text)
             } else if (reference?.id != null && actions != null) {
                 val scope = ReminderRequests.deleteScope(text) ?: return null
                 if (reference.recurring && scope.isEmpty()) {
@@ -427,6 +428,30 @@ class MessageHandler(
                 null
             }
         return call?.let { executeDirect(user, it, eventId, zone, now, budget) }
+    }
+
+    private suspend fun namedDelete(
+        user: CoreUser,
+        text: String,
+    ): ToolCall? {
+        val query = namedDeleteQuery(text)?.takeIf { actions != null } ?: return null
+        val args =
+            buildJsonObject {
+                put("query", query)
+                put("include_done", true)
+            }
+        val result = core.callTool(user.id, "find_reminders", args)
+        if (result.isError) return null
+        val data = Json.parseToJsonElement(result.text).jsonObject
+        if (data.value("truncated") == "true") return null
+        val phrase = query.split(Regex("""(?U)\s+""")).joinToString("""\s+""", transform = Regex::escape)
+        val titleMatch = Regex("""(?iU)(?<![\p{L}\p{N}])$phrase(?![\p{L}\p{N}])""")
+        val match =
+            (data["candidates"] as? JsonArray)
+                .orEmpty()
+                .filterIsInstance<JsonObject>()
+                .singleOrNull { titleMatch.containsMatchIn(it.value("text")) }
+        return match?.takeIf { it.value("kind") == "one_time" }?.numericId("id")?.let { ReminderRequests.delete(it, false) }
     }
 
     private suspend fun executeDirect(

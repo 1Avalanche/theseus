@@ -16,20 +16,72 @@ import theseus.agent.llm.LlmResponse
 import theseus.agent.llm.Role
 import theseus.agent.llm.ToolCall
 import theseus.agent.pipeline.FakeDialogs
+import theseus.agent.pipeline.ReminderActions
+import theseus.agent.pipeline.ReplyRenderer
 import theseus.agent.system.EventSnapshot
 import theseus.agent.system.InMemoryAgentStore
 import theseus.agent.system.Incoming
+import theseus.agent.system.McpOperations
 import theseus.agent.system.ReminderReplyLinks
 import theseus.agent.system.RestReply
 import theseus.agent.system.SystemCore
 import theseus.agent.system.finishWithParts
 import theseus.agent.system.replyParts
+import theseus.agent.texts.Texts
+import theseus.core.domain.reminder.ReminderStatus
 import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDateTime
 
 class EvalRunnerTest {
+    @Test fun `reply deletes a delivered reminder after confirmation`() = deleteDeliveredReminder("удали это напоминание", 100)
+
+    @Test fun `delete delivered reminder by name`() = deleteDeliveredReminder("удали напоминание про корм коту", null)
+
+    private fun deleteDeliveredReminder(
+        text: String,
+        replyTo: Long?,
+    ) = runBlocking {
+        val harness = traceHarness()
+        val original = harness.state.getValue(42)
+        val firedAt = LocalDateTime.parse("2026-12-18T16:00")
+        val delivered =
+            original.copy(
+                text = "Купить корм коту",
+                startLocal = firedAt,
+                status = ReminderStatus.DONE,
+                nextFireAt = null,
+                lastFiredAt = firedAt.atZone(original.timezone).toInstant(),
+            )
+        harness.state[42] = delivered
+        val before = harness.state.toMap()
+        val store = InMemoryAgentStore()
+        val handler =
+            harness.handler(
+                script(),
+                store,
+                FakeDialogs(),
+                SystemCore { method, path, _, _ ->
+                    assertEquals("GET", method)
+                    assertEquals("/deliveries/by-message?user_id=1&message_id=100", path)
+                    RestReply(200, objectJson("""{"reminder_id":42,"occurrence_local":"$firedAt"}"""))
+                },
+            )
+        val reply = requireNotNull(handler.handleReply(1, text, "remove-cat-food", replyTo))
+        assertTrue(reply.text.contains("Купить корм коту"), reply.text)
+        val accept = reply.buttons.flatten().single { it.text == "Удалить" }
+        assertEquals(before, harness.state)
+
+        val texts = Texts.load("texts/agent.properties")
+        val operations = McpOperations(store, harness.core)
+        val actions = ReminderActions(harness.core, store, operations, ReplyRenderer(texts), texts, harness.clock)
+        val user = requireNotNull(harness.core.findUserByChat(1))
+        val confirmed = requireNotNull(actions.callback(Incoming("confirm-cat-food", 1, callback = accept.data), user))
+        assertTrue(confirmed.text.contains("Удалил"), confirmed.text)
+        assertEquals(before + (42L to delivered.copy(status = ReminderStatus.DELETED)), harness.state)
+    }
+
     @Test fun `tomorrow morning creates through core without a model round`() =
         runBlocking {
             val harness = traceHarness("2026-12-18T23:59")

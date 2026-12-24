@@ -18,7 +18,8 @@ internal object ReminderRequests {
             """(?iU)\b(?:и|или|кажд\p{L}*|ежедневно|еженедельно|сегодня|завтра|послезавтра|через|""" +
                 """утром|вечером|потом|если|об этом|ещ[её] раз)\b|[\d,;«»"!?]""",
         )
-    private val delete = Regex("""(?iU)\s*удали(?:\s+(?:его|её|ее|это))?(?:\s+(вообще|навсегда|полностью|всю серию))?[.!]?\s*""")
+    private val delete =
+        Regex("""(?iU)\s*удали(?:\s+(?:это\s+напоминание|его|её|ее|это))?(?:\s+(вообще|навсегда|полностью|всю серию))?[.!]?\s*""")
     private val relative = Regex("""(?iU)\b(послезавтра|завтра)(?:\s+(утром|дн[её]м|вечером))?[.!]?\s*$""")
     private val relativeDates = mapOf("завтра" to 1, "tomorrow" to 1, "послезавтра" to 2)
     private val negatedDay = Regex("""(?iU)\bне\s*$""")
@@ -133,6 +134,10 @@ internal object ReminderRequests {
             }.toString(),
         )
 }
+
+private val NAMED_DELETE = Regex("""(?iU)\s*удали\s+напоминание\s+про\s+([\p{L}\p{N}]+(?:\s+[\p{L}\p{N}]+)*)[.!]?\s*""")
+
+internal fun namedDeleteQuery(text: String): String? = NAMED_DELETE.matchEntire(text)?.groupValues?.get(1)
 
 /** История уточняет запрос. Ранее выполненная команда требует нового явного упоминания. */
 internal class CreationGuard(
