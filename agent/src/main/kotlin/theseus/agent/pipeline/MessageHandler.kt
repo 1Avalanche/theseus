@@ -208,8 +208,10 @@ class MessageHandler(
         val command = ExpenseRequests.parse(text)
         directTopic(user, eventId, text, turn, zone, now, budget)?.let { return it }
         directExpense(user, eventId, text, turn, topic, command, now)?.let { return it }
-        directRequest(user, text, eventId, turn, zone, now, budget)?.let { return it }
-        val messages = mutableListOf(ChatMessage(Role.SYSTEM, prompt.system(user, now)))
+        directRequest(user, text, eventId, turn, zone, now, budget, sourceTime)?.let { return it }
+        val system = prompt.system(user, now)
+        val night = NightReminderDates.isNight(sourceTime.atZone(zone))
+        val messages = mutableListOf(ChatMessage(Role.SYSTEM, if (night) "$system\n${texts.get("context.reminder_date")}" else system))
         budget.trace.mark("usage_check")
         usage.before(user.id)
         if (session != null) {
@@ -269,14 +271,21 @@ class MessageHandler(
             when (pending.action) {
                 PendingAction.DELETE_ALL -> continueTopic(user, eventId, text, pending, zone, now, budget)
                 PendingAction.DELETE_REMINDER -> continueReminderChoice(user, eventId, text, pending, zone, now, budget)
+                PendingAction.CREATE_REMINDER -> continueReminderDate(user, eventId, text, pending, zone, now, budget)
             }
-        return reply ?: when {
-            turn.target !is ReplyTarget.TopicReply -> null
-            pending.answer != ExpectedAnswer.REMINDER_ID -> BotReply(texts.get("reply.clarify_topic"))
+        return reply ?: if (turn.target is ReplyTarget.TopicReply) repeatTopicQuestion(pending, now) else null
+    }
+
+    private fun repeatTopicQuestion(
+        pending: TopicExpectation,
+        now: Instant,
+    ): BotReply =
+        when {
+            pending.answer == ExpectedAnswer.DOMAIN -> BotReply(texts.get("reply.clarify_topic"))
             !pending.isCurrent(now) -> BotReply(texts.get("reply.topic_expired"))
+            pending.answer == ExpectedAnswer.REMINDER_DATE -> repeatReminderDate(pending)
             else -> repeatReminderChoice(pending)
         }
-    }
 
     private suspend fun directExpense(
         user: CoreUser,
@@ -370,6 +379,47 @@ class MessageHandler(
         return expectations?.withExpectation(reply, pending) ?: reply
     }
 
+    private suspend fun continueReminderDate(
+        user: CoreUser,
+        eventId: String,
+        text: String,
+        pending: TopicExpectation,
+        zone: ZoneId,
+        now: Instant,
+        budget: TurnBudget,
+    ): BotReply? {
+        val draft = pending.reminderDate ?: return null
+        if (TopicAnswer.parse(text) == TopicAnswer.CANCEL) return BotReply(texts.get("reply.topic_cancelled"))
+        val call = NightReminderDates.select(draft, text)
+        if (call == null && !NightReminderDates.isDateAnswer(text)) return null
+        return when {
+            !pending.isCurrent(now) || draft.timezone != zone.id -> BotReply(texts.get("reply.topic_expired"))
+            call == null -> repeatReminderDate(pending)
+            else -> executeDirect(user, call, eventId, zone, now, budget)
+        }
+    }
+
+    private fun repeatReminderDate(pending: TopicExpectation): BotReply {
+        val draft = requireNotNull(pending.reminderDate)
+        val reply = BotReply(NightReminderDates.question(draft, texts))
+        return expectations?.withExpectation(reply, pending) ?: reply
+    }
+
+    private fun nightDateReply(
+        calls: List<ToolCall>,
+        text: String,
+        zone: ZoneId,
+        sourceTime: Instant,
+        now: Instant,
+    ): BotReply? {
+        val local = sourceTime.atZone(zone)
+        val draft = calls.firstNotNullOfOrNull { NightReminderDates.draft(it, text, local) } ?: return null
+        if (calls.size != 1) return BotReply(texts.get("reply.reminder_date_batch"))
+        return repeatReminderDate(
+            TopicExpectation(ExpectedAnswer.REMINDER_DATE, PendingAction.CREATE_REMINDER, now.toString(), reminderDate = draft),
+        )
+    }
+
     private suspend fun turnToolsContext(
         user: CoreUser,
         turn: TurnContext,
@@ -447,6 +497,7 @@ class MessageHandler(
         zone: ZoneId,
         now: Instant,
         budget: TurnBudget,
+        sourceTime: Instant,
     ): BotReply? {
         val reference = turn.reference
         return when {
@@ -457,7 +508,9 @@ class MessageHandler(
                     } else {
                         null
                     }
-                series ?: ReminderRequests.create(text)?.let { executeDirect(user, it, eventId, zone, now, budget) }
+                series ?: ReminderRequests.create(text)?.let {
+                    nightDateReply(listOf(it), text, zone, sourceTime, now) ?: executeDirect(user, it, eventId, zone, now, budget)
+                }
                     ?: namedDelete(user, text, eventId, zone, now, budget)
             }
             reference?.id != null && actions != null -> {
@@ -547,6 +600,7 @@ class MessageHandler(
         budget: TurnBudget,
     ): BotReply {
         budget.trace.selected(call, null)
+        budget.mutationStarted = true
         val result = execute(user, call, "$eventId:direct")
         budget.trace.outcome(result)
         return result.reply ?: BotReply(render(call, result, null, zone, now) ?: texts.get("reply.unconfirmed"))
@@ -922,6 +976,14 @@ class MessageHandler(
         val candidates = candidateResult(messages, rawResults)
         if (ToolResultContext.incompleteSelection(rawResults.values, calls)) return BotReply(texts.get("reply.search_truncated"))
         targetChoice(calls, toolContext.reference, question, candidates, zone, now)?.let { return it }
+        val dateWording =
+            if (toolContext.topics.continuation == DialogTopic.REMINDER) {
+                val previous = session?.entries.orEmpty().lastOrNull { it.role == Role.USER }
+                "$question ${previous?.content.orEmpty()}"
+            } else {
+                question
+            }
+        nightDateReply(calls, dateWording, zone, toolContext.sourceTime, now)?.let { return it }
         val results =
             calls.mapIndexed { index, call ->
                 budget.trace.executing(call)
