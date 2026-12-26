@@ -244,6 +244,8 @@ class ConversationMemoryTest {
                 )
             assertTrue(ContextBudget.fits(base, 13000))
             assertTrue(ContextBudget.fits(withHistory))
+            val nightSystem = system.copy(content = "${system.content}\n${texts.get("context.reminder_date")}")
+            assertTrue(ContextBudget.fits(withHistory.copy(messages = listOf(nightSystem) + withHistory.messages.drop(1))))
             println(
                 "Бюджет main, create=$create: ${ContextBudget.estimate(
                     base,

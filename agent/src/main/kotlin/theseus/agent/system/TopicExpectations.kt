@@ -2,6 +2,7 @@ package theseus.agent.system
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import theseus.agent.core.CoreUser
@@ -31,7 +32,12 @@ internal class TopicExpectations(
         reply: BotReply,
         expectation: TopicExpectation,
     ): BotReply {
-        val prefix = if (expectation.action == PendingAction.DELETE_ALL) PREFIX else REMINDER_PREFIX
+        val prefix =
+            when (expectation.action) {
+                PendingAction.DELETE_ALL -> PREFIX
+                PendingAction.DELETE_REMINDER -> REMINDER_PREFIX
+                PendingAction.CREATE_REMINDER -> REMINDER_DATE_PREFIX
+            }
         return reply.copy(parts = listOf(ReplyPart(reply, prefix + Json.encodeToString(expectation))))
     }
 
@@ -78,6 +84,7 @@ internal class TopicExpectations(
         when {
             key.startsWith(PREFIX) -> Json.decodeFromString(key.removePrefix(PREFIX))
             key.startsWith(REMINDER_PREFIX) -> Json.decodeFromString(key.removePrefix(REMINDER_PREFIX))
+            key.startsWith(REMINDER_DATE_PREFIX) -> Json.decodeFromString(key.removePrefix(REMINDER_DATE_PREFIX))
             else -> null
         }
 
@@ -90,6 +97,7 @@ internal class TopicExpectations(
         const val LINK_SAVED = 200
         const val PREFIX = "topic-v1:"
         const val REMINDER_PREFIX = "reminder-choice-v1:"
+        const val REMINDER_DATE_PREFIX = "reminder-date-v1:"
         const val METHOD = "TOPIC_LINK"
     }
 }
@@ -100,6 +108,7 @@ internal data class TopicExpectation(
     val action: PendingAction,
     val createdAt: String,
     val reminderIds: List<Long> = emptyList(),
+    val reminderDate: ReminderDateDraft? = null,
 ) {
     fun isCurrent(now: Instant): Boolean {
         val created = Instant.parse(createdAt)
@@ -108,7 +117,14 @@ internal data class TopicExpectation(
 }
 
 @Serializable
-internal enum class ExpectedAnswer { DOMAIN, REMINDER_ID, }
+internal enum class ExpectedAnswer { DOMAIN, REMINDER_ID, REMINDER_DATE, }
 
 @Serializable
-internal enum class PendingAction { DELETE_ALL, DELETE_REMINDER, }
+internal enum class PendingAction { DELETE_ALL, DELETE_REMINDER, CREATE_REMINDER, }
+
+@Serializable
+internal data class ReminderDateDraft(
+    val firstDate: String,
+    val timezone: String,
+    val arguments: JsonObject,
+)
